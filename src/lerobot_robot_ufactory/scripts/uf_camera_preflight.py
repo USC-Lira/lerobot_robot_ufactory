@@ -142,7 +142,7 @@ def run_worker(args, *worker_args):
 
 
 def inventory(args):
-    from lerobot_robot_ufactory.utils.camera_preflight import ROLES
+    from lerobot_robot_ufactory.utils.camera_preflight import ROLES, find_v4l_rgb
     import pyrealsense2 as rs
     entries = run_worker(args, "--inventory-worker")
     devices = {d.get_info(rs.camera_info.serial_number): d.get_info(rs.camera_info.name)
@@ -159,7 +159,7 @@ def inventory(args):
     result = []
     for number, entry in enumerate(entries, 1):
         serial = entry["serial"]
-        paths = sorted(p for p in Path("/dev/v4l/by-id").glob("*video-index0")
+        paths = sorted(p for p in Path("/dev/v4l/by-id").glob("*video-index*")
                        if serial.lower() in p.name.lower())
         state = states.get(serial, {})
         preview = ("ACTIVE" if state.get("live") else "DISABLED" if "停用" in (state.get("error") or "")
@@ -167,7 +167,7 @@ def inventory(args):
         key = ROLES[number-1] if number <= len(ROLES) else "camera_"+serial
         result.append({"number": number, "serial": serial, "key": key, "model": entry["model"],
             "backend": entry["backend"], "fps": entry["fps"],
-            "device_path": str(paths[0]) if paths else None,
+            "device_path": find_v4l_rgb(paths) if entry['backend'] != 'realsense' else (str(paths[0]) if paths else None),
             "connected": serial in devices or bool(paths), "preview": preview})
     return result
 

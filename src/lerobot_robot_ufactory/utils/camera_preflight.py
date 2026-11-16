@@ -15,6 +15,19 @@ ROLES = ("front", "overhead", "side", "near_side", "closeup", "rear")
 PROFILE_KEYS = ("fx", "fy", "cx", "cy", "coeffs", "distortion_model", "image_size")
 
 
+def find_v4l_rgb(paths, run=subprocess.run):
+    """A physical RealSense device has depth/metadata nodes as well as RGB."""
+    for path in paths:
+        try:
+            result = run(["v4l2-ctl", "-d", str(path), "--list-formats-ext"],
+                         text=True, capture_output=True, timeout=3, check=False)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0 and "YUYV" in result.stdout and "1280x720" in result.stdout:
+            return str(path)
+    return None
+
+
 def select_cameras(text, inventory):
     numbers = [int(value.strip()) for value in text.split(",") if value.strip()]
     by_number = {c["number"]: c for c in inventory}
@@ -28,6 +41,8 @@ def select_cameras(text, inventory):
     missing = [str(c["number"]) for c in chosen if not c["connected"]]
     if missing:
         raise ValueError("Selected cameras are not physically detected: " + ", ".join(missing))
+    if any(c['backend'] != 'realsense' and not c.get('device_path') for c in chosen):
+        raise ValueError("A selected camera has no supported 1280x720 RGB interface. Check its V4L2 formats.")
     return chosen
 
 
@@ -35,7 +50,7 @@ def camera_config(spec):
     common = {"width": 1280, "height": 720, "fps": spec["fps"]}
     if spec["backend"] == "realsense":
         return {"type": "intelrealsense", "serial_number_or_name": spec["serial"], **common}
-    return {"type": "opencv", "index_or_path": spec["device_path"], **common}
+    return {"type": "opencv", "index_or_path": spec["device_path"], "fourcc": "YUYV", **common}
 
 
 def session_config(original, chosen):

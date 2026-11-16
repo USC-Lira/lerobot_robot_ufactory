@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from lerobot_robot_ufactory.utils.camera_preflight import (
-    CameraSession, check_dataset, preview_handoff, select_cameras, session_config, summarize_samples,
+    CameraSession, check_dataset, find_v4l_rgb, preview_handoff, select_cameras, session_config, summarize_samples,
 )
 
 
@@ -33,6 +33,15 @@ def test_selection_is_distinct_and_physically_present():
     missing[0]["connected"] = False
     with pytest.raises(ValueError, match="not physically"):
         select_cameras("1", missing)
+
+
+def test_v4l_selection_uses_rgb_format_instead_of_depth_or_metadata_index():
+    def query(command, **kwargs):
+        formats = {'depth-index0': 'Z16 1280x720', 'metadata-index1': '',
+                   'rgb-index5': 'YUYV Size: Discrete 1280x720'}
+        return SimpleNamespace(returncode=0, stdout=formats[command[2]])
+    assert find_v4l_rgb(['depth-index0', 'metadata-index1', 'rgb-index5'], query) == 'rgb-index5'
+    assert find_v4l_rgb(['depth-index0', 'metadata-index1'], query) is None
 
 
 def test_configuration_keeps_only_selected_views_and_preserves_robot():
