@@ -69,56 +69,82 @@ Recording: **Space** starts, **Right** saves, **Left** discards, **Esc** exits. 
 
 The original profiles use D455 `035622251296` and D415 `217222067304` at 640×480/30 fps. Preflight generates a separate 1280×720 configuration; it never overwrites these profiles. Dual recording opens each shared camera once.
 
-## Camera preflight and video selection
+## Select cameras once; record many times
 
-On the configured USC workstation, activate the existing LeRobot environment and choose the arm profile:
+On the configured USC workstation, activate the existing environment and set the controller profile:
 
 ```bash
 cd ~/code/lerobot_robot_ufactory
 source .venv/bin/activate
 CFG=config/liralab/xarm7_216_gello.yaml
+```
+
+### Preflight: once per camera setup
+
+```bash
 uf-camera-preflight --config_path="$CFG"
 ```
 
-Select camera numbers, for example `2,3,6`. The next run remembers the selection. The tool lists physical presence separately from preview status, temporarily pauses idle camera preview, and tests all selected streams together for 30 seconds using the recording driver. A desktop terminal shows a small preview; SSH works without a preview window. Hold the existing 25 mm ChArUco board (ID35–69) still in the shared view when prompted. The board can be removed after the check.
+The program lists physically connected cameras and remembers the views you select, for example `2,3,6`. After selection it asks two independent questions:
 
-To inspect devices without pausing preview:
+```text
+Run the 30-second stability check? [y/N]:
+Check saved extrinsics with the ChArUco board? [y/N]:
+```
+
+Press Enter to skip either check, or `y` to run it. Selecting views alone does not open camera streams or pause preview; it confirms physical presence, not streaming stability. Skipped checks are recorded as `SKIPPED`, never as passed.
+
+For the optional board check, hold the existing 25 mm ChArUco board (ID35–69) still in the shared view when prompted. Remove it afterward. Factory intrinsics are trusted; the check verifies the saved camera-to-camera extrinsics without refitting them. This does not verify camera-to-robot hand-eye calibration.
+
+- Stream `WARN`: inspect the reported frame rate, timeouts and longest gap.
+- Stream `FAIL`: fix the camera fault and rerun before recording.
+- Extrinsics `UNKNOWN`: no conclusion, for example the board is not visible or a selected view has no saved extrinsics.
+- Extrinsics `FAIL`: inspect board placement and camera mounts; persistent failure requires recalibration before using multi-camera geometry.
+
+If a requested board check returns `FAIL` or `UNKNOWN`, answer `Save this selection for RGB recording? [y/N]:` to decide once whether to proceed with unverified extrinsics. Skipping the board check deliberately selects RGB recording without verified extrinsics. Recording reuses this decision. A failed or cancelled preflight cannot silently reuse an older successful result.
+
+To inspect devices only:
 
 ```bash
 uf-camera-preflight --list
 ```
 
-To check and then launch normal xArm recording with selected videos:
+For unattended selection, use `--cameras=2,3,6`. Add `--check-streams` and/or `--check-board` to request checks, or `--skip-streams` and/or `--skip-board` to explicitly skip them. Without an interactive terminal, unspecified checks are skipped. `--seconds` changes the stability test duration; `--allow-unverified-calibration` accepts unverified geometry when a requested board check cannot pass.
+
+### Recording: repeat as needed
+
+Exit teleoperation first. Edit `dataset.root`, `dataset.repo_id` and `dataset.single_task` in `$CFG`, then run:
 
 ```bash
-uf-camera-preflight --config_path="$CFG" --record
+uf-camera-record --config_path="$CFG"
 ```
 
-The recorder keeps its normal Enter/Space/arrow/Esc controls. Camera checks do not connect to the robot or GELLO; `--record` starts the normal hardware initialization after checks. Exit teleoperation before recording.
+This reuses the saved views and reads the current robot, controller and dataset settings from `$CFG`. It does not repeat stability or board checks. It verifies that the saved cameras are still connected, pauses idle preview, launches the existing recorder and restores preview on exit. The recorder keeps its Enter/Space/arrow/Esc controls.
 
-- `PASS`: the check passed.
-- `WARN`: reduced streaming performance or unverified extrinsics; inspect the reported reason.
-- `FAIL` for a stream: recording is blocked until the camera fault is resolved.
-- `FAIL` for extrinsics: the saved relative poses failed the board check; inspect the setup and recalibrate if needed.
-- `UNKNOWN` for extrinsics: no conclusion, for example the board is hidden or a view has no saved extrinsics. This is not a successful calibration check.
-
-When extrinsics are `FAIL` or `UNKNOWN`, the tool asks `Continue with RGB recording? [y/N]:`. Continuing saves that decision in the report and does not mark geometry as verified. Non-interactive recording requires explicit `--allow-unverified-calibration` in this situation. `--skip-board` deliberately produces `UNKNOWN`.
-
-Reports, board evidence and the generated `record.yaml` are saved under `~/.local/state/xarm-preflight/runs/`. The output prints the exact paths. The generated configuration only contains selected cameras. Camera 2 is the 15 fps D415, so including it sets the dataset to 15 fps; selecting only 30 fps cameras sets it to 30 fps. Source cameras keep their validated native rates. Existing `front` and `overhead` names are preserved; other default names are `side`, `near_side`, `closeup` and `rear`. A temporary witness used to check a single view is never recorded. Unless an encoder is explicitly configured, preflight selects low-latency H.264 (`ultrafast`, CRF 23, two encoder threads); the default AV1 encoder stalled camera readers during the live write test.
-
-Choose a new dataset or explicitly resume a compatible one:
+For a new dataset, edit `$CFG` or override its destination:
 
 ```bash
-uf-camera-preflight --config_path="$CFG" --cameras=2,3,6 --record \
+uf-camera-record --config_path="$CFG" \
   --dataset-root=~/data/my_task --repo-id=local/my_task
-uf-camera-preflight --config_path="$CFG" --cameras=2,3,6 --record --resume
 ```
 
-For resume, `dataset.root` in the source profile must point to that dataset, or pass the same `--dataset-root` and `--repo-id` again. Changing views, resolution or dataset FPS requires a new dataset. The original robot, GELLO and task settings are retained.
+To append, keep the same destination and camera selection:
 
-The existing `~/code/usc-camera-preview` project supplies the camera inventory, checksummed calibration archive and calibration environment. Preflight uses its pinned, checksummed RSUSB build for both checking and the recorder it launches; the workstation's default V4L2 SDK cannot enumerate this setup reliably. The board worker runs in the existing calibration environment, so SciPy is not added to the LeRobot environment. Use `--preview-root` or `--calibration-python` if these locations differ. Install this checkout with `uv pip install --no-deps -e .` after activating the existing environment to register the new command.
+```bash
+uf-camera-record --config_path="$CFG" --resume
+```
 
-The existing preview service must be idle before handoff. Its previous running/stopped state and disabled-camera settings are preserved on completion, cancellation or error. Preflight verifies relative camera geometry only, not camera-to-robot hand-eye calibration or dynamic synchronization. A 30-second stream check does not guarantee indefinite recording performance.
+If you used destination overrides, pass them again when resuming. Changing controller, views, image size or dataset FPS requires a new dataset. Repeat preflight when changing camera selection, reconnecting cameras, moving mounts or investigating a camera problem; individual episodes and dataset-name changes do not require it.
+
+Only selected cameras are recorded at 1280×720. Including camera 2 gives a 15 fps dataset; selecting only 30 fps cameras gives 30 fps. A temporary camera assisting a single-view geometry check is never recorded. Source YAML files and calibration archives remain unchanged.
+
+### Workstation integration
+
+The existing `~/code/usc-camera-preview` project supplies inventory, the calibration archive and calibration environment. Both commands use its pinned, checksummed RSUSB SDK. Use the same `--preview-root`, `--calibration-python` and `--state-dir` overrides for both commands if needed. Register the commands with `uv pip install --no-deps -e .` in the existing LeRobot environment.
+
+Preflight reports are saved under `~/.local/state/xarm-preflight/runs/`; recording configurations and reports are under `recordings/`. Reports distinguish completed, skipped, failed and cancelled checks. The preview service must be idle before a camera check or recording takes ownership of it. Its prior running/stopped state is restored after completion, cancellation or error.
+
+Unless explicitly configured, generated recording YAML uses the validated low-latency H.264 settings. The core recorder loop is unchanged.
 
 ## Validation status
 

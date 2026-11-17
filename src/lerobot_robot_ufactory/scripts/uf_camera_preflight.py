@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -141,12 +142,24 @@ def run_worker(args, *worker_args):
     return json.loads(result.stdout)
 
 
+def query_camera_devices(rs):
+    """Preview may still be reopening USB devices after the previous recording."""
+    for attempt in range(4):
+        try:
+            return {d.get_info(rs.camera_info.serial_number): d.get_info(rs.camera_info.name)
+                    for d in rs.context().query_devices()}
+        except RuntimeError as exc:
+            if attempt == 3:
+                raise RuntimeError("Camera enumeration failed. Wait for camera preview to settle, then retry.") from exc
+            print("Camera devices are still initializing; retrying...", flush=True)
+            time.sleep(.5 * (attempt + 1))
+
+
 def inventory(args):
     from lerobot_robot_ufactory.utils.camera_preflight import ROLES, find_v4l_rgb
     import pyrealsense2 as rs
     entries = run_worker(args, "--inventory-worker")
-    devices = {d.get_info(rs.camera_info.serial_number): d.get_info(rs.camera_info.name)
-               for d in rs.context().query_devices()}
+    devices = query_camera_devices(rs)
     try:
         import urllib.request
         with urllib.request.urlopen("http://127.0.0.1:8765/api/status", timeout=3) as response:
@@ -174,8 +187,6 @@ def inventory(args):
 
 def board_check(args, session, selected, folder):
     import cv2
-    if args.skip_board:
-        return {"status": "UNKNOWN", "message": "Board verification was skipped."}
     print("Place the ChArUco board in the shared view and hold it still.", flush=True)
     if sys.stdin.isatty():
         input("Press Enter when the board is stationary: ")
@@ -238,65 +249,135 @@ def record(config_path, resume):
             signal.signal(sig, handler)
 
 
-def run(args):
+
+def confirm(prompt):
+    return sys.stdin.isatty() and input(prompt).strip().lower() in ("y", "yes")
+
+
+def optional_check(value, prompt):
+    return confirm(prompt) if value is None else value
+
+
+@contextmanager
+def operation_lock(state):
     import fcntl
-    import yaml
-    from lerobot_robot_ufactory.utils.camera_preflight import (
-        CameraSession, check_dataset, preview_handoff, select_cameras, session_config,
-    )
-    sdk = configure_sdk(args)
-    devices = inventory(args)
-    print("Camera inventory (physical presence and preview status are independent):")
-    for c in devices:
-        presence = "CONNECTED" if c["connected"] else "NOT DETECTED"
-        print(f"  {c['number']}: {c['key']:<10} {c['model']:<8} {c['serial']} | {presence} | preview {c['preview']}")
-    if args.list:
-        return 0
-    if args.config_path is None:
-        raise ValueError("--config_path is required for a preflight check.")
-    source = args.config_path.expanduser().resolve()
-    original = yaml.safe_load(source.read_text())
-    state = args.state_dir.expanduser()
     state.mkdir(parents=True, exist_ok=True)
     with (state/"operation.lock").open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError("Another xArm camera preflight or recording is already running.") from None
-        saved = state/"selection.json"
-        default = ",".join(str(c["number"]) for c in devices if c["number"] in (2, 3, 6) and c["connected"])
-        if saved.exists():
-            previous = json.loads(saved.read_text())["serials"]
-            restored = [c for c in devices if c["serial"] in previous and c["connected"]]
-            if len(restored) == len(previous):
-                default = ",".join(str(c["number"]) for c in restored)
-        selection = args.cameras
-        if selection is None:
-            if not sys.stdin.isatty():
-                raise ValueError("Non-interactive checks require --cameras, for example --cameras 2,3,6.")
-            selection = input(f"Select cameras [{default}]: ").strip() or default
-        chosen = select_cameras(selection, devices)
-        config, features = session_config(original, chosen)
-        if args.dataset_root:
-            config["dataset"]["root"] = str(args.dataset_root.expanduser().resolve())
-        if args.repo_id:
-            config["dataset"]["repo_id"] = args.repo_id
-        if args.record:
-            check_dataset(config, features, args.resume)
-        folder = state/"runs"/(time.strftime("%Y%m%d_%H%M%S_")+uuid.uuid4().hex[:8])
-        folder.mkdir(parents=True)
-        config_path, report_path = folder/"record.yaml", folder/"report.json"
-        config_path.write_text(yaml.safe_dump(config, sort_keys=False))
-        report = {"schema_version": 1, "status": "RUNNING", "source_config": str(source),
-                  "recording_config": str(config_path), "selected_cameras": chosen,
-                  "dataset_fps": config["dataset"]["fps"], "started_unix": time.time(),
-                  "recorder_started": False}
-        report["camera_sdk"] = sdk
+        yield
+
+
+def make_run_folder(state, category="runs"):
+    folder = state/category/(time.strftime("%Y%m%d_%H%M%S_")+uuid.uuid4().hex[:8])
+    folder.mkdir(parents=True)
+    return folder
+
+
+def recording_config(args, chosen):
+    import yaml
+    from lerobot_robot_ufactory.utils.camera_preflight import session_config
+    original = yaml.safe_load(args.config_path.expanduser().resolve().read_text())
+    config, features = session_config(original, chosen)
+    if args.dataset_root:
+        config["dataset"]["root"] = str(args.dataset_root.expanduser().resolve())
+    if args.repo_id:
+        config["dataset"]["repo_id"] = args.repo_id
+    return config, features
+
+
+def record_saved(args, devices, sdk):
+    """Reuse the selection, but read current robot/task/dataset settings on every launch."""
+    import yaml
+    from lerobot_robot_ufactory.utils.camera_preflight import check_dataset, preview_handoff, select_cameras
+    state = args.state_dir.expanduser().resolve()
+    saved = state/"selection.json"
+    if not saved.exists():
+        raise ValueError("No saved camera selection. Run uf-camera-preflight first.")
+    selection = json.loads(saved.read_text())
+    report_file = selection.get("preflight_report")
+    if not report_file or not Path(report_file).is_file():
+        raise ValueError("Run uf-camera-preflight once to prepare a reusable camera selection.")
+    preflight = json.loads(Path(report_file).read_text())
+    if (not preflight.get("ready_for_recording") or preflight["status"] in ("FAIL", "CANCELLED", "RUNNING")
+            or any(s["status"] == "FAIL" for s in preflight.get("streams", {}).values())):
+        raise ValueError("The latest preflight did not prepare a usable selection. Run uf-camera-preflight again.")
+    serials = selection["serials"]
+    if serials != [c["serial"] for c in preflight["selected_cameras"]]:
+        raise ValueError("Camera selection and preflight report disagree. Run uf-camera-preflight again.")
+    by_serial = {c["serial"]: c for c in devices}
+    missing = [s for s in serials if s not in by_serial or not by_serial[s]["connected"]]
+    if missing:
+        raise ValueError("Saved cameras are not connected: "+", ".join(missing)+". Reconnect them or rerun preflight.")
+    chosen = select_cameras(",".join(str(by_serial[s]["number"]) for s in serials), devices)
+    for current, checked in zip(chosen, preflight["selected_cameras"]):
+        if any(current[k] != checked[k] for k in ("serial", "backend", "fps")):
+            raise ValueError("A selected camera profile changed. Run uf-camera-preflight again.")
+    config, features = recording_config(args, chosen)
+    check_dataset(config, features, args.resume)
+    folder = make_run_folder(state, "recordings")
+    config_path, report_path = folder/"record.yaml", folder/"report.json"
+    config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+    report = {"status": "RUNNING", "preflight_report": str(report_file), "camera_sdk": sdk,
+              "source_config": str(args.config_path.expanduser().resolve()),
+              "recording_config": str(config_path), "selected_cameras": chosen,
+              "started_unix": time.time(), "resume": args.resume}
+    write_json(report_path, report)
+    print("Using saved cameras: "+", ".join(str(c["number"]) for c in chosen)+". Preflight checks will not run again.")
+    if preflight["extrinsics"]["status"] != "PASS":
+        print("Saved choice: RGB recording with unverified extrinsics.")
+    try:
+        with preview_handoff():
+            report["recorder_exit_code"] = record(config_path, args.resume)
+        report["status"] = "COMPLETE" if report["recorder_exit_code"] == 0 else "FAIL"
+        return report["recorder_exit_code"]
+    except KeyboardInterrupt:
+        report["status"] = "CANCELLED"
+        raise
+    except Exception as exc:
+        report.update(status="FAIL", error=str(exc))
+        raise
+    finally:
+        report["finished_unix"] = time.time()
         write_json(report_path, report)
-        try:
-            # A single selected view may use a temporary calibrated witness; it is not recorded.
+
+
+def preflight(args, devices, sdk):
+    from lerobot_robot_ufactory.utils.camera_preflight import CameraSession, preview_handoff, select_cameras
+    state = args.state_dir.expanduser().resolve()
+    saved = state/"selection.json"
+    default = ",".join(str(c["number"]) for c in devices if c["number"] in (2, 3, 6) and c["connected"])
+    if saved.exists():
+        previous = json.loads(saved.read_text())["serials"]
+        restored = [c for c in devices if c["serial"] in previous and c["connected"]]
+        if len(restored) == len(previous):
+            default = ",".join(str(c["number"]) for c in restored)
+    selection = args.cameras
+    if selection is None:
+        if not sys.stdin.isatty():
+            raise ValueError("Non-interactive checks require --cameras, for example --cameras 2,3,6.")
+        selection = input(f"Select cameras [{default}]: ").strip() or default
+    chosen = select_cameras(selection, devices)
+    config, _ = recording_config(args, chosen)
+    print("Selected cameras are physically connected: "+", ".join(str(c["number"]) for c in chosen))
+    check_streams = optional_check(args.check_streams, f"Run the {args.seconds:g}-second stability check? [y/N]: ")
+    check_board = optional_check(args.check_board, "Check saved extrinsics with the ChArUco board? [y/N]: ")
+    folder = make_run_folder(state)
+    report_path = folder/"report.json"
+    report = {"schema_version": 2, "status": "RUNNING", "source_config": str(args.config_path.expanduser().resolve()),
+              "selected_cameras": chosen, "dataset_fps": config["dataset"]["fps"],
+              "started_unix": time.time(), "camera_sdk": sdk, "ready_for_recording": False,
+              "streams": {c["serial"]: {"status": "SKIPPED"} for c in chosen},
+              "extrinsics": {"status": "SKIPPED", "message": "Board verification was skipped."}}
+    write_json(report_path, report)
+    # Point to this attempt immediately, so failed/cancelled checks cannot leave an old PASS in use.
+    write_json(saved, {"serials": [c["serial"] for c in chosen], "preflight_report": str(report_path)})
+    try:
+        if check_streams or check_board:
             check_specs = list(chosen)
-            if len(chosen) == 1 and not args.skip_board:
+            if len(chosen) == 1 and check_board:
                 witnesses = [c for c in devices if c["connected"] and c["number"] in (1, 2, 3, 6)
                              and c["serial"] != chosen[0]["serial"]]
                 if witnesses:
@@ -305,78 +386,127 @@ def run(args):
                     print(f"Camera {witness['number']} will assist the extrinsics check only; it will not be recorded.")
             with preview_handoff():
                 with CameraSession(check_specs, required_serials={c['serial'] for c in chosen}) as session:
-                    print(f"Testing selected cameras for {args.seconds:g} seconds...", flush=True)
-                    measured = session.measure(args.seconds, not args.no_preview)
-                    selected_serials = {c["serial"] for c in chosen}
-                    report["streams"] = {s: v for s, v in measured.items() if s in selected_serials}
-                    report["check_streams"] = measured
-                    report["auxiliary_camera_errors"] = {s: e for s, e in session.errors.items() if s not in selected_serials}
+                    if check_streams:
+                        print(f"Testing selected cameras for {args.seconds:g} seconds...", flush=True)
+                        measured = session.measure(args.seconds, not args.no_preview)
+                        report["streams"] = {c["serial"]: measured[c["serial"]] for c in chosen}
+                        report["check_streams"] = measured
+                        for c in chosen:
+                            m = measured[c["serial"]]
+                            print(f"{m['status']}: Camera {c['number']}: {m['effective_fps']:.2f}/{m['target_fps']} fps, "
+                                  f"{m['timeouts']} timeouts, longest gap {m['max_no_new_frame_ms']:.1f} ms")
+                    if check_board:
+                        if any(v['status'] == 'FAIL' for v in report['streams'].values()):
+                            report['extrinsics'] = {'status': 'UNKNOWN', 'message': 'Resolve the camera stream fault before checking the board.'}
+                        else:
+                            report["extrinsics"] = board_check(args, session, chosen, folder)
+                    report["auxiliary_camera_errors"] = {s: e for s, e in session.errors.items() if s not in {c['serial'] for c in chosen}}
                     for c in chosen:
-                        m = measured[c["serial"]]
-                        print(f"{m['status']}: Camera {c['number']}: {m['effective_fps']:.2f}/{m['target_fps']} fps, "
-                              f"{m['timeouts']} timeouts, longest gap {m['max_no_new_frame_ms']:.1f} ms")
-                    if any(v['status'] == 'FAIL' for v in report['streams'].values()):
-                        report['extrinsics'] = {'status': 'UNKNOWN', 'message': 'Resolve the camera stream fault before checking the board.'}
-                    else:
-                        report["extrinsics"] = board_check(args, session, chosen, folder)
-                stream_status = [v["status"] for v in report["streams"].values()]
-                report["status"] = "FAIL" if "FAIL" in stream_status else "WARN" if (
-                    "WARN" in stream_status or report["extrinsics"]["status"] != "PASS") else "PASS"
-                ext = report["extrinsics"]
-                print(f"{ext['status']}: Extrinsics. "+ext.get("message", "Stationary-board checks passed."))
-                print(f"Recording configuration: {config_path}\nReport: {report_path}")
-                write_json(saved, {"serials": [c["serial"] for c in chosen]})
-                write_json(report_path, report)
-                if args.record and report["status"] != "FAIL":
-                    consent = ext["status"] == "PASS" or args.allow_unverified_calibration
-                    if not consent and sys.stdin.isatty():
-                        consent = input("Extrinsics are not verified. Continue with RGB recording? [y/N]: ").strip().lower() in ("y", "yes")
-                    report["unverified_calibration_accepted"] = ext["status"] != "PASS" and consent
-                    if consent:
-                        # Cameras are closed here; preview stays paused until the recorder exits.
-                        report["recorder_started"] = True
-                        write_json(report_path, report)
-                        report["recorder_exit_code"] = record(config_path, args.resume)
-                        return report["recorder_exit_code"]
-                    print("Recording was not started. Use a visible stationary board or explicitly accept unverified extrinsics.")
-                elif not args.record:
-                    print("To check again and record, rerun this command with --record.")
-                return 2 if report["status"] == "FAIL" else 1 if report["status"] == "WARN" else 0
-        except KeyboardInterrupt:
-            report["status"] = "CANCELLED"
-            raise
-        except Exception as exc:
-            report.update(status="FAIL", error=str(exc))
-            raise
-        finally:
-            report["finished_unix"] = time.time()
-            write_json(report_path, report)
+                        if c["serial"] in session.errors:
+                            report["streams"][c["serial"]] = {
+                                "status": "FAIL", "error": session.errors[c["serial"]]}
+        stream_status = [v["status"] for v in report["streams"].values()]
+        ext = report["extrinsics"]
+        if not check_streams:
+            print("SKIPPED: Stream stability was not tested.")
+        print(f"{ext['status']}: Extrinsics. "+ext.get("message", "Stationary-board checks passed."))
+        consent = ext["status"] in ("PASS", "SKIPPED") or args.allow_unverified_calibration
+        if not consent and "FAIL" not in stream_status:
+            consent = confirm("Extrinsics are not verified. Save this selection for RGB recording? [y/N]: ")
+        report["unverified_calibration_accepted"] = ext["status"] != "PASS" and consent
+        report["ready_for_recording"] = "FAIL" not in stream_status and consent
+        report["status"] = ("FAIL" if "FAIL" in stream_status else "WARN" if (
+            "WARN" in stream_status or ext["status"] in ("FAIL", "UNKNOWN")) else
+            "SKIPPED" if not check_streams and not check_board else "PASS")
+        if report["ready_for_recording"]:
+            print("Camera selection saved. Record as often as needed with:")
+            import shlex
+            command = ["uf-camera-record", "--config_path="+str(args.config_path)]
+            for flag, value, default in (
+                ("--state-dir", args.state_dir, Path.home()/".local/state/xarm-preflight"),
+                ("--preview-root", args.preview_root, DEFAULT_PREVIEW_ROOT),
+            ):
+                if value.expanduser().resolve() != default.expanduser().resolve():
+                    command.append(flag+"="+str(value))
+            if args.calibration_python:
+                command.append("--calibration-python="+str(args.calibration_python))
+            print("  "+shlex.join(command))
+        else:
+            print("Selection is not ready for recording. Resolve the reported issue and rerun preflight.")
+        print(f"Report: {report_path}")
+        return 2 if report["status"] == "FAIL" else 1 if not report["ready_for_recording"] or report["status"] == "WARN" else 0
+    except KeyboardInterrupt:
+        report.update(status="CANCELLED", ready_for_recording=False)
+        raise
+    except Exception as exc:
+        report.update(status="FAIL", ready_for_recording=False, error=str(exc))
+        raise
+    finally:
+        report["finished_unix"] = time.time()
+        write_json(report_path, report)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Check camera connectivity, streaming stability and saved extrinsics before xArm recording.")
+def run(args):
+    sdk = configure_sdk(args)
+    devices = inventory(args)
+    if not args.record_only:
+        print("Camera inventory (physical presence and preview status are independent):")
+        for c in devices:
+            presence = "CONNECTED" if c["connected"] else "NOT DETECTED"
+            print(f"  {c['number']}: {c['key']:<10} {c['model']:<8} {c['serial']} | {presence} | preview {c['preview']}")
+    if args.list:
+        return 0
+    if args.config_path is None:
+        raise ValueError("--config_path is required.")
+    with operation_lock(args.state_dir.expanduser().resolve()):
+        if args.record_only:
+            return record_saved(args, devices, sdk)
+        result = preflight(args, devices, sdk)
+        if args.record:
+            return record_saved(args, devices, sdk)
+        return result
+
+
+def parse_args(argv=None, record_only=False):
+    parser = argparse.ArgumentParser(description=(
+        "Record with the saved camera selection, without repeating preflight checks." if record_only else
+        "Select cameras once; optionally check streaming stability and saved extrinsics."))
+    parser.set_defaults(record_only=record_only, record=False, list=False, inventory_worker=False, board_worker=None)
     parser.add_argument("--config_path", type=Path, help="Existing xArm recording YAML; never overwritten")
-    parser.add_argument("--cameras", help="Comma-separated camera numbers; omit for interactive selection")
-    parser.add_argument("--list", action="store_true", help="List physical cameras without pausing preview")
-    parser.add_argument("--seconds", type=float, default=30., help="Concurrent stream test duration (default: 30 seconds)")
-    parser.add_argument("--no-preview", action="store_true", help="Disable the local OpenCV preview window")
-    parser.add_argument("--skip-board", action="store_true", help="Skip board verification and report extrinsics as UNKNOWN")
-    parser.add_argument("--record", action="store_true", help="Launch the existing LeRobot recorder after camera checks")
     parser.add_argument("--resume", action="store_true", help="Append to a compatible existing dataset")
     parser.add_argument("--dataset-root", type=Path, help="Dataset directory for this run")
     parser.add_argument("--repo-id", help="Dataset repository ID for this run, e.g. local/my_task")
-    parser.add_argument("--allow-unverified-calibration", action="store_true", help="Explicitly accept RGB recording with unverified extrinsics")
     parser.add_argument("--preview-root", type=Path, default=DEFAULT_PREVIEW_ROOT, help="Existing USC camera preview project")
     parser.add_argument("--calibration-python", type=Path, help="Existing calibration environment Python")
-    parser.add_argument("--state-dir", type=Path, default=Path.home()/".local/state/xarm-preflight", help="Reports, generated configurations and saved selection")
-    parser.add_argument("--inventory-worker", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--board-worker", type=Path, help=argparse.SUPPRESS)
-    args = parser.parse_args()
+    parser.add_argument("--state-dir", type=Path, default=Path.home()/".local/state/xarm-preflight", help="Reports and saved camera selection")
+    if not record_only:
+        parser.add_argument("--cameras", help="Comma-separated camera numbers; omit for interactive selection")
+        parser.add_argument("--list", action="store_true", help="List physical cameras without pausing preview")
+        parser.add_argument("--seconds", type=float, default=30., help="Optional stream test duration (default: 30 seconds)")
+        parser.add_argument("--no-preview", action="store_true", help="Disable the local OpenCV preview window")
+        streams = parser.add_mutually_exclusive_group()
+        streams.add_argument("--check-streams", dest="check_streams", action="store_true", default=None, help="Run the stability check without asking")
+        streams.add_argument("--skip-streams", dest="check_streams", action="store_false", help="Skip the stability check without asking")
+        board = parser.add_mutually_exclusive_group()
+        board.add_argument("--check-board", dest="check_board", action="store_true", default=None, help="Run the board check without asking")
+        board.add_argument("--skip-board", dest="check_board", action="store_false", help="Skip the board check without asking")
+        parser.add_argument("--allow-unverified-calibration", action="store_true", help="Accept RGB recording if a requested board check cannot verify extrinsics")
+        parser.add_argument("--record", action="store_true", help="Also launch recording afterward; normally use uf-camera-record separately")
+        parser.add_argument("--inventory-worker", action="store_true", help=argparse.SUPPRESS)
+        parser.add_argument("--board-worker", type=Path, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if not record_only and not 1 <= args.seconds <= 300:
+        parser.error("--seconds must be between 1 and 300.")
+    if args.resume and not (record_only or args.record):
+        parser.error("Use uf-camera-record --resume to append without repeating preflight.")
+    args.preview_root = args.preview_root.expanduser().resolve()
+    return args
+
+
+def main(record_only=False):
+    args = parse_args(record_only=record_only)
     if args.inventory_worker or args.board_worker:
         return worker(args)
-    if not 1 <= args.seconds <= 300:
-        parser.error("--seconds must be between 1 and 300.")
-    args.preview_root = args.preview_root.expanduser().resolve()
     def interrupted(*_):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, interrupted)
@@ -388,6 +518,10 @@ def main():
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print("FAIL: "+str(exc), file=sys.stderr)
         return 2
+
+
+def record_main():
+    return main(record_only=True)
 
 
 if __name__ == "__main__":

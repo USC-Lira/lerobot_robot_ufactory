@@ -4,6 +4,7 @@ import copy
 import json
 import subprocess
 from types import SimpleNamespace
+from pathlib import Path
 
 import pytest
 
@@ -225,56 +226,239 @@ def test_help_is_english(capsys, monkeypatch):
     assert not any("\u4e00" <= char <= "\u9fff" for char in output)
 
 
-@pytest.mark.parametrize('accepted', [False, True])
-def test_record_handoff_requires_explicit_acceptance_and_closes_cameras(tmp_path, monkeypatch, accepted):
+@pytest.fixture
+def workflow(tmp_path, monkeypatch):
     import yaml
     from contextlib import contextmanager
     from lerobot_robot_ufactory.utils import camera_preflight as checks
     from lerobot_robot_ufactory.scripts import uf_camera_preflight as cli
-    source = tmp_path/'source.yaml'
+    source = tmp_path / "source.yaml"
     original = config()
-    original['dataset']['root'] = str(tmp_path/'new-dataset')
+    original["dataset"]["root"] = str(tmp_path / "dataset")
     source.write_text(yaml.safe_dump(original))
-    calls = []
+    ctx = SimpleNamespace(cli=cli, source=source, state=tmp_path / "state", events=[],
+                          stream_status="PASS", board_status="PASS", devices=specs(), recordings=[],
+                          camera_open=False, preview_paused=False, camera_errors={})
+
     class FakeSession:
         errors = {}
-        def __init__(self, specs, **kwargs):
-            pass
+        def __init__(self, devices, **kwargs):
+            self.devices = devices
+            self.errors = ctx.camera_errors
         def __enter__(self):
+            ctx.events.append("open_cameras")
+            ctx.camera_open = True
             return self
         def measure(self, *args):
-            return {c['serial']: {'status': 'PASS', 'effective_fps': c['fps'],
-                    'target_fps': c['fps'], 'timeouts': 0, 'max_no_new_frame_ms': 70.} for c in specs()[1:]}
+            ctx.events.append("stability")
+            return {c["serial"]: {"status": ctx.stream_status, "effective_fps": c["fps"],
+                    "target_fps": c["fps"], "timeouts": 0, "max_no_new_frame_ms": 70.}
+                    for c in self.devices}
         def __exit__(self, *args):
-            calls.append('cameras_closed')
+            ctx.camera_open = False
+            ctx.events.append("close_cameras")
+
     @contextmanager
     def handoff():
-        calls.append('preview_paused')
+        ctx.events.append("pause_preview")
+        ctx.preview_paused = True
         try:
             yield
         finally:
-            calls.append('preview_restored')
+            ctx.preview_paused = False
+            ctx.events.append("restore_preview")
+
+    def board(*args):
+        ctx.events.append("board")
+        return {"status": ctx.board_status, "message": "Fake board result."}
+
     def recorder(path, resume):
-        assert calls[-1] == 'cameras_closed'
-        assert set(yaml.safe_load(path.read_text())['robot']['cameras']) == {'overhead', 'side'}
-        calls.append('record')
+        assert not ctx.camera_open and ctx.preview_paused
+        ctx.recordings.append((yaml.safe_load(path.read_text()), resume))
+        ctx.events.append("record")
         return 0
-    monkeypatch.setattr(checks, 'CameraSession', FakeSession)
-    monkeypatch.setattr(checks, 'preview_handoff', handoff)
-    monkeypatch.setattr(cli, 'configure_sdk', lambda args: None)
-    monkeypatch.setattr(cli, 'inventory', lambda args: specs())
-    monkeypatch.setattr(cli, 'board_check', lambda *args: {'status': 'UNKNOWN', 'message': 'No visible board.'})
-    monkeypatch.setattr(cli, 'record', recorder)
-    monkeypatch.setattr('sys.stdin', SimpleNamespace(isatty=lambda: False))
-    args = SimpleNamespace(list=False, config_path=source, state_dir=tmp_path/'state', cameras='2,3',
-        dataset_root=None, repo_id=None, record=True, resume=False, skip_board=True,
-        seconds=1, no_preview=True, allow_unverified_calibration=accepted)
-    assert cli.run(args) == (0 if accepted else 1)
-    assert ('record' in calls) is accepted
-    assert calls[-1] == 'preview_restored'
-    report = json.loads(next((tmp_path/'state/runs').glob('*/report.json')).read_text())
-    assert report['recorder_started'] is accepted
-    assert report['unverified_calibration_accepted'] is accepted
+
+    monkeypatch.setattr(checks, "CameraSession", FakeSession)
+    monkeypatch.setattr(checks, "preview_handoff", handoff)
+    monkeypatch.setattr(cli, "configure_sdk", lambda args: None)
+    monkeypatch.setattr(cli, "inventory", lambda args: ctx.devices)
+    monkeypatch.setattr(cli, "board_check", board)
+    monkeypatch.setattr(cli, "record", recorder)
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False))
+    ctx.args = lambda extra=(), record=False: cli.parse_args(
+        ["--config_path", str(source), "--state-dir", str(ctx.state),
+         *([] if record else ["--cameras", "2,3"]), *extra], record_only=record)
+    ctx.report = lambda: json.loads(Path(
+        json.loads((ctx.state / "selection.json").read_text())["preflight_report"]).read_text())
+    return ctx
+
+
+@pytest.mark.parametrize("streams,board", [(False, False), (True, False), (False, True), (True, True)])
+def test_optional_checks_are_independent_and_do_not_record(workflow, streams, board):
+    w = workflow
+    args = w.args(["--check-streams" if streams else "--skip-streams",
+                   "--check-board" if board else "--skip-board"])
+    assert w.cli.run(args) == 0
+    assert ("stability" in w.events) is streams
+    assert ("board" in w.events) is board
+    assert not w.recordings
+    assert not w.camera_open and not w.preview_paused
+    report = w.report()
+    assert report["ready_for_recording"]
+    assert report["extrinsics"]["status"] == ("PASS" if board else "SKIPPED")
+    assert {r["status"] for r in report["streams"].values()} == ({"PASS"} if streams else {"SKIPPED"})
+    if not streams and not board:
+        assert not w.events  # Presence/selection alone never opens cameras or stops preview.
+        assert report["status"] == "SKIPPED"
+
+
+def test_interactive_selection_asks_both_optional_questions_default_no(workflow, monkeypatch):
+    w = workflow
+    prompts = []
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+    def answer(prompt):
+        prompts.append(prompt)
+        return "2,3" if prompt.startswith("Select cameras") else ""
+    monkeypatch.setattr("builtins.input", answer)
+    args = w.args()
+    args.cameras = None
+    assert w.cli.run(args) == 0
+    assert len(prompts) == 3
+    assert "stability check? [y/N]" in prompts[1]
+    assert "extrinsics" in prompts[2]
+    assert not w.events
+
+
+def test_repeated_recording_reuses_selection_and_reads_current_dataset(workflow):
+    import yaml
+    w = workflow
+    assert w.cli.run(w.args()) == 0
+    prepared = (w.state / "selection.json").read_text()
+    for i in range(2):
+        original = yaml.safe_load(w.source.read_text())
+        original["dataset"].update(root=str(w.state / f"new-{i}"), single_task=f"task-{i}")
+        w.source.write_text(yaml.safe_dump(original))
+        assert w.cli.run(w.args(record=True)) == 0
+        recorded, resume = w.recordings[-1]
+        assert recorded["dataset"]["single_task"] == f"task-{i}"
+        assert recorded["dataset"]["root"].endswith(f"new-{i}")
+        assert set(recorded["robot"]["cameras"]) == {"overhead", "side"}
+        assert not resume
+    assert (w.state / "selection.json").read_text() == prepared
+    assert w.events == ["pause_preview", "record", "restore_preview"] * 2
+
+
+@pytest.mark.parametrize("accepted", [False, True])
+@pytest.mark.parametrize("status", ["UNKNOWN", "FAIL"])
+def test_unverified_board_choice_is_made_once_at_preflight(workflow, accepted, status):
+    w = workflow
+    w.board_status = status
+    flags = ["--check-board", *(["--allow-unverified-calibration"] if accepted else [])]
+    assert w.cli.run(w.args(flags)) == 1
+    assert w.report()["ready_for_recording"] is accepted
+    assert w.report()["unverified_calibration_accepted"] is accepted
+    if accepted:
+        assert w.cli.run(w.args(record=True)) == 0
+        assert w.cli.run(w.args(record=True)) == 0
+        assert len(w.recordings) == 2
+    else:
+        with pytest.raises(ValueError, match="not prepare"):
+            w.cli.run(w.args(record=True))
+        assert not w.recordings
+
+
+def test_failed_stream_invalidates_old_ready_selection(workflow):
+    w = workflow
+    assert w.cli.run(w.args()) == 0
+    w.stream_status = "FAIL"
+    assert w.cli.run(w.args(["--check-streams", "--check-board"])) == 2
+    assert "board" not in w.events
+    with pytest.raises(ValueError, match="not prepare"):
+        w.cli.run(w.args(record=True))
+    assert not w.recordings
+    assert not w.camera_open and not w.preview_paused
+
+
+def test_cancelled_check_invalidates_old_ready_selection(workflow, monkeypatch):
+    w = workflow
+    assert w.cli.run(w.args()) == 0
+    def cancelled(*args):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(w.cli, "board_check", cancelled)
+    with pytest.raises(KeyboardInterrupt):
+        w.cli.run(w.args(["--check-board"]))
+    assert w.report()["status"] == "CANCELLED"
+    with pytest.raises(ValueError, match="not prepare"):
+        w.cli.run(w.args(record=True))
+    assert not w.camera_open and not w.preview_paused
+
+
+def test_record_refuses_missing_saved_camera_instead_of_substituting(workflow):
+    w = workflow
+    assert w.cli.run(w.args()) == 0
+    w.devices[1]["connected"] = False
+    with pytest.raises(ValueError, match="not connected"):
+        w.cli.run(w.args(record=True))
+    assert not w.events
+
+
+def test_record_requires_new_preflight_for_legacy_selection(workflow):
+    w = workflow
+    w.state.mkdir()
+    (w.state / "selection.json").write_text(json.dumps({"serials": ["2", "3"]}))
+    with pytest.raises(ValueError, match="prepare a reusable"):
+        w.cli.run(w.args(record=True))
+    assert not w.events
+
+
+def test_record_resume_validates_dataset_before_opening_hardware(workflow):
+    w = workflow
+    assert w.cli.run(w.args()) == 0
+    with pytest.raises(ValueError, match="does not exist"):
+        w.cli.run(w.args(["--resume"], record=True))
+    assert not w.events
+
+
+def test_known_camera_error_blocks_even_when_stability_check_was_skipped(workflow):
+    w = workflow
+    w.camera_errors["2"] = "Disconnected during board check"
+    assert w.cli.run(w.args(["--check-board"])) == 2
+    assert not w.report()["ready_for_recording"]
+    with pytest.raises(ValueError, match="not prepare"):
+        w.cli.run(w.args(record=True))
+
+
+def test_resume_uses_saved_views_without_repeating_checks(workflow):
+    import yaml
+    w = workflow
+    assert w.cli.run(w.args()) == 0
+    root = Path(yaml.safe_load(w.source.read_text())["dataset"]["root"])
+    (root / "meta").mkdir(parents=True)
+    (root / "meta/info.json").write_text(json.dumps({"fps": 15, "features": {
+        f"observation.images.{name}": {"shape": [720, 1280, 3], "dtype": "video"}
+        for name in ("overhead", "side")}}))
+    assert w.cli.run(w.args(["--resume"], record=True)) == 0
+    assert w.recordings[-1][1] is True
+    assert w.events == ["pause_preview", "record", "restore_preview"]
+
+
+def test_record_failure_restores_preview(workflow, monkeypatch):
+    w = workflow
+    assert w.cli.run(w.args()) == 0
+    def failed(*args):
+        raise RuntimeError("Fake recorder failure")
+    monkeypatch.setattr(w.cli, "record", failed)
+    with pytest.raises(RuntimeError, match="Fake recorder failure"):
+        w.cli.run(w.args(record=True))
+    assert w.events[-1] == "restore_preview"
+    assert not w.preview_paused
+
+
+def test_combined_legacy_option_still_closes_cameras_before_recording(workflow):
+    w = workflow
+    assert w.cli.run(w.args(["--record", "--check-streams", "--check-board"])) == 0
+    assert w.events == ["pause_preview", "open_cameras", "stability", "board", "close_cameras",
+                        "restore_preview", "pause_preview", "record", "restore_preview"]
 
 
 @pytest.mark.parametrize('signum', [2, 15])
@@ -293,3 +477,25 @@ def test_record_cancellation_does_not_send_duplicate_terminal_interrupt(monkeypa
     with pytest.raises(KeyboardInterrupt):
         cli.record(Path('/fake/record.yaml'), False)
     assert sent == ([] if signum == signal.SIGINT else [signal.SIGINT])
+
+
+@pytest.mark.parametrize("failures", [2, 4])
+def test_enumeration_retries_transient_startup_but_reports_persistent_failure(monkeypatch, failures):
+    from lerobot_robot_ufactory.scripts import uf_camera_preflight as cli
+    calls, waits = [], []
+    def query():
+        calls.append(True)
+        if len(calls) <= failures:
+            raise RuntimeError("failed to set power state")
+        return [SimpleNamespace(get_info=lambda key: {"serial": "123", "name": "D435i"}[key])]
+    rs = SimpleNamespace(context=lambda: SimpleNamespace(query_devices=query),
+                         camera_info=SimpleNamespace(serial_number="serial", name="name"))
+    monkeypatch.setattr(cli.time, "sleep", waits.append)
+    if failures == 4:
+        with pytest.raises(RuntimeError, match="Camera enumeration failed"):
+            cli.query_camera_devices(rs)
+        assert len(calls) == 4
+    else:
+        assert cli.query_camera_devices(rs) == {"123": "D435i"}
+        assert len(calls) == 3
+    assert len(waits) == len(calls) - 1

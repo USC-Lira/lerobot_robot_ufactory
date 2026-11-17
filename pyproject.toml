@@ -40,6 +40,7 @@ uf-lerobot-eval = "lerobot_robot_ufactory.scripts.uf_lerobot_eval:main"
 uf-vive-calibrate = "lerobot_robot_ufactory.scripts.vive_calibrate:main"
 uf-camera-view = "lerobot_robot_ufactory.scripts.uf_camera_view:main"
 uf-camera-preflight = "lerobot_robot_ufactory.scripts.uf_camera_preflight:main"
+uf-camera-record = "lerobot_robot_ufactory.scripts.uf_camera_preflight:record_main"
 
 [project.optional-dependencies]
 # GELLO 遥操作
