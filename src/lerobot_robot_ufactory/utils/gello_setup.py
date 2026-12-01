@@ -105,7 +105,7 @@ def lock_devices(cfg):
     Must come first: the GELLO driver kills (SIGKILL) any program that has its port open, which
     would leave that program's arm running with no cleanup.
     """
-    from lerobot_robot_ufactory.utils.system_lock import LockBusy, acquire_lock, release_lock
+    from lerobot_robot_ufactory.utils.system_lock import LockBusy, acquire_lock
 
     robot = cfg.robot
     robots = list(robot.robots.values()) if getattr(robot, "robots", None) else [robot]
