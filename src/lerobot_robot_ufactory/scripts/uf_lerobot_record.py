@@ -415,7 +415,18 @@ def record(
         print(f"Saved {recorded_episodes} trial(s) in {session_dir / 'episodes'}")
     return dataset
 
+def discard_typed_keys():
+    """Keys pressed during the trial (Space, arrows) also reached the terminal; drop them."""
+    try:
+        import termios
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception:
+        pass  # Not a terminal: nothing was buffered.
+
+
 def review_episode(*, default_discard, command_failed, only_fail):
+    discard_typed_keys()
     allowed = ("fail",) if only_fail else ("success", "fail")
     default = "fail" if (command_failed or only_fail) else ""
     while True:

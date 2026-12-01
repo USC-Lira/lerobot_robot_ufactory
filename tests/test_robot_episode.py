@@ -1328,3 +1328,16 @@ def test_validator_rejects_data_the_spec_forbids(hardware, defect, reason):
     meta_path.write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match=reason):
         validate_episode(folder)
+
+
+def test_keys_pressed_during_the_trial_are_dropped_before_the_review(monkeypatch):
+    import termios
+
+    flushed = []
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setattr(termios, "tcflush", lambda stream, queue: flushed.append(queue))
+    answers = iter(["s", ""])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    assert uf_lerobot_record.review_episode(default_discard=False, command_failed=False,
+                                            only_fail=False) == ("success", True)
+    assert flushed == [termios.TCIFLUSH]

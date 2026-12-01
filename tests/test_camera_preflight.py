@@ -509,11 +509,8 @@ def test_enumeration_retries_transient_startup_but_reports_persistent_failure(mo
 
 
 def edited_lab_profile(tmp_path):
-    """The right-arm GELLO profile with its port placeholder filled in, as a user would."""
-    source = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
-    profile = tmp_path / "xarm7_216_gello.yaml"
-    profile.write_text(source.read_text().replace("REPLACE_GELLO_216", "usb-FTDI_example-if00-port0"))
-    return profile
+    """The right-arm GELLO profile, whose leader port is already set."""
+    return Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
 
 
 def test_camera_record_defaults_to_episode_with_saved_selection(workflow, monkeypatch, tmp_path):
@@ -592,12 +589,12 @@ def test_camera_operations_are_exclusive_across_state_folders(tmp_path):
 
 
 def test_record_reports_an_unedited_gello_port_before_pausing_preview(workflow, monkeypatch):
-    profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
+    profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_239_gello.yaml"
     assert workflow.cli.run(workflow.args()) == 0
     args = workflow.cli.parse_args(["--config_path", str(profile), "--state-dir", str(workflow.state)],
                                    record_only=True)
     events_before = list(workflow.events)
-    with pytest.raises(ValueError, match="REPLACE_GELLO_216"):
+    with pytest.raises(ValueError, match="REPLACE_GELLO_239"):
         workflow.cli.run(args)
     assert workflow.events == events_before
 

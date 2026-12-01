@@ -1,4 +1,4 @@
-# Set the GELLO port after identifying which leader belongs to this arm.
+# Right xArm7 with its GELLO leader (adapter FT8ISRWA) and the original UFACTORY gripper.
 robot:
   type: uf::robot
   id: arm216
@@ -25,7 +25,7 @@ robot:
 teleop:
   type: uf::gello_teleop
   id: gello216
-  port: "/dev/serial/by-id/REPLACE_GELLO_216"
+  port: "/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FT8ISRWA-if00-port0" # The right arm's leader.
   joint_ids: [1, 2, 3, 4, 5, 6, 7]
   joint_signs: [1, 1, 1, 1, 1, 1, 1] # Verify each joint direction onsite.
   start_joints: [0, 0, 0, 0, 0, 0, 0] # Leader reference; Space aligns to the arm.

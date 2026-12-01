@@ -2,7 +2,7 @@
 
 How to set up an account, teleoperate the **right xArm7** (`192.168.1.216`) with a **GELLO** leader arm or a **SpaceMouse**, and record trials in the lab's dataset format. The left arm and two-arm setups are covered at the end, under [Other setups](#9-other-setups).
 
-1. [Administrator: once per new lab member](#1-administrator-once-per-new-lab-member)
+1. [Administrator setup](#1-administrator-setup)
 2. [Install: once per account](#2-install-once-per-account)
 3. [Every new terminal](#3-every-new-terminal)
 4. [Teleoperate](#4-teleoperate)
@@ -12,37 +12,40 @@ How to set up an account, teleoperate the **right xArm7** (`192.168.1.216`) with
 8. [Troubleshooting](#8-troubleshooting)
 9. [Other setups](#9-other-setups)
 
-## 1. Administrator: once per new lab member
+## 1. Administrator setup
 
-An existing account with `sudo` runs these on the workstation. Replace `NEW_USER` with the new username.
+An account with `sudo` runs these on the workstation.
+
+**Once per workstation.** Skip this if `/data/xarm-collection` already exists.
+
+```bash
+sudo groupadd xarm                        # Members may write to the shared data folder.
+sudo mkdir /data/xarm-collection
+sudo chgrp xarm /data/xarm-collection
+sudo chmod 2775 /data/xarm-collection     # New files keep the xarm group.
+sudo apt-get install -y spacenavd libspnav-dev && sudo systemctl enable --now spacenavd   # SpaceMouse
+```
+
+**Once per new lab member.** Replace `NEW_USER` with their username.
 
 ```bash
 sudo adduser NEW_USER
-sudo usermod -aG dialout,xarm NEW_USER   # dialout: GELLO USB port. xarm: shared data folder.
+sudo usermod -aG dialout,xarm NEW_USER    # dialout: GELLO USB port. xarm: shared data folder.
 ```
 
-The new member must log out and back in before the groups take effect.
+An account that is already logged in must log out and back in before the new groups apply.
 
-**First time only:** create the shared data folder. Skip this if `/data/xarm-collection` already exists.
-
-```bash
-sudo groupadd xarm
-sudo mkdir /data/xarm-collection
-sudo chgrp xarm /data/xarm-collection
-sudo chmod 2775 /data/xarm-collection    # Group members can write; new files keep the xarm group.
-```
-
-> **Current limitation: cameras.** Camera selection and recording use the `usc-camera-preview` project, and so does the live camera preview service. Both are installed in the `peiqi` account (`/home/peiqi/code/usc-camera-preview`), which other accounts cannot read. Until an administrator installs them somewhere every account can use, sections 5 and 6 only work from that account. Teleoperation (section 4) works from any account.
+Cameras need more setup; see the note at the top of [section 5](#5-choose-cameras).
 
 ## 2. Install: once per account
 
-From your laptop, log into the workstation:
+You need the USC network or the USC VPN. From your laptop, log into the workstation with your username:
 
 ```bash
-ssh -t NEW_USER@10.137.31.180
+ssh YOUR_USERNAME@10.137.31.180
 ```
 
-Then install:
+Install:
 
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -56,22 +59,18 @@ uv pip install --torch-backend cpu -e ".[gello,spacemouse]" "lerobot[intelrealse
 echo 'export UF_COLLECTION_ROOT=/data/xarm-collection' >> ~/.bashrc
 ```
 
-Check the result in a new terminal:
+Check in a new terminal:
 
 ```bash
-id                          # The list must include dialout and xarm.
+id                          # Must list dialout and xarm.
 echo "$UF_COLLECTION_ROOT"  # Must print /data/xarm-collection.
 ```
 
-**GELLO only:** tell the profile which USB port your leader uses.
-
-1. Plug in the GELLO leader and run `ls -l /dev/serial/by-id/`.
-2. Open `config/liralab/xarm7_216_gello.yaml`.
-3. Replace `/dev/serial/by-id/REPLACE_GELLO_216` with the full path you saw, for example `/dev/serial/by-id/usb-FTDI_..._FT8ISRWA-if00-port0`. Identify the leader by its label; do not rely on `/dev/ttyUSB0` numbering.
+The GELLO profile already points to the right arm's leader (USB adapter `FT8ISRWA`). If you use a different leader, run `ls -l /dev/serial/by-id/`, unplug and replug the leader to see which entry it is, and put that path in `teleop.port` in `config/liralab/xarm7_216_gello.yaml`.
 
 ## 3. Every new terminal
 
-Run robot commands in a terminal **on the workstation's own desktop**, next to the arm. While a robot command runs, the desktop reads the keys globally: **Space**, the arrows and **Esc** count even when typed in another window, so do not type elsewhere.
+Log in to the **workstation's own desktop with your account** (use *Switch User* if someone else is logged in), so you are next to the arm. Open a terminal there:
 
 ```bash
 cd ~/code/lerobot_robot_ufactory
@@ -80,7 +79,7 @@ CFG=config/liralab/xarm7_216_gello.yaml          # GELLO
 # CFG=config/liralab/xarm7_216_spacemouse.yaml   # SpaceMouse
 ```
 
-All commands below use `$CFG`.
+While a robot command runs, **Space**, **Esc** and the arrow keys control the robot even when another window has focus, so don't type anywhere else.
 
 ## 4. Teleoperate
 
@@ -102,36 +101,37 @@ uf-robot-teleop --config_path="$CFG"
 | **←** | Pauses and re-initializes the arm at the next **Space**. Use it after a controller error. |
 | **Esc** | Stops the arm and exits. |
 
-- **GELLO:** at start, the arm takes the leader's current pose as its reference, so it does not jump. It then follows the leader at up to 10°/s. The trigger closes the gripper. The first time you use a leader, move one joint at a time. If an arm joint turns the opposite way, flip that joint's entry in `joint_signs` in `$CFG`.
-- **SpaceMouse:** push or twist to move along the fixed robot-base axes, and let go to stop. Hold the left button to open the gripper and the right button to close it.
+- **GELLO:** every time tracking starts, the arm takes the leader's current pose as its reference, so it does not jump. It then follows the leader at up to 10°/s, and the trigger closes the gripper. The first time you use a leader, move one joint at a time. If an arm joint turns the opposite way, change that joint's `1` to `-1` in `teleop.joint_signs` in `$CFG`, then restart.
+- **SpaceMouse:** push or twist to move along the fixed robot-base axes (up to 50 mm/s and 15°/s), and let go to stop. Hold the left button to open the gripper and the right button to close it.
 
 ## 5. Choose cameras
 
-Run this once per account, and again whenever cameras are moved, replugged or replaced. Exit teleoperation first.
+> **Today only the `peiqi` account can choose cameras and record.** The camera tools and the live camera preview are installed in that account's home folder, which other accounts cannot read. Other accounts can teleoperate (section 4). An administrator has to install the camera project (`usc-camera-preview`) somewhere all accounts can read before this changes.
+
+Run this once per account, and again whenever cameras are moved, replugged or replaced:
 
 ```bash
 uf-camera-preflight --config_path="$CFG"
 ```
 
-1. The program lists the cameras. Type the ones to record, for example `2,3,6`. The dataset format accepts the calibrated cameras **1, 2, 3 and 6**.
+1. The program lists the cameras. Press Enter to accept the cameras shown in brackets, or type a list such as `2,3,6`. Choose only from **1, 2, 3 and 6**: these are calibrated, and recording refuses the others.
 2. It asks two optional questions. Press Enter to skip either one, or type `y` to run it.
    - *Stability check:* streams the selected cameras for 30 seconds.
-   - *Board check:* hold the ChArUco board (25 mm, markers 35–69) still where every selected camera can see it. This checks that the saved camera positions still match.
-3. It saves your selection. Recording reuses it until you run preflight again.
+   - *Board check:* hold the ChArUco board (25 mm, markers 35–69) still where every selected camera can see it, and press Enter when asked. This checks that the cameras haven't moved since calibration.
+3. If the board check did not pass, it asks `Save this selection for RGB recording? [y/N]`. Type `y` to record anyway, or press Enter to stop and fix the problem.
+4. Recording reuses the saved selection until you run preflight again. A failed or cancelled preflight also replaces it.
 
 | Result | Meaning | What to do |
 |---|---|---|
-| `PASS` | The check succeeded. | Nothing. |
-| `SKIPPED` | You skipped the check. | Nothing, unless you suspect a problem. |
 | `WARN` | Low frame rate, gaps or timeouts. | Read the numbers; reseat the camera's cable if they look bad. |
-| `UNKNOWN` | No conclusion, for example the board was not visible. | Repeat the board check, or skip it. |
+| `UNKNOWN` | No conclusion, for example the board was not visible. | Repeat the board check, or type `y` at the save question. |
 | `FAIL` | Camera fault, or the cameras have moved since calibration. | Fix it and run preflight again. Recording refuses a failed board check. |
 
-Camera 2 runs at 15 fps. If you select it, control and recording run at 15 Hz; otherwise they run at 30 Hz.
+`PASS` and `SKIPPED` need no action. Camera 2 runs at 15 fps; if you select it, control and recording run at 15 Hz, otherwise at 30 Hz.
 
 ## 6. Record trials
 
-Exit teleoperation first.
+Exit teleoperation first: only one program can control the arm at a time. The program calls a trial an *episode*.
 
 ```bash
 uf-camera-record --config_path="$CFG"
@@ -140,24 +140,24 @@ uf-camera-record --config_path="$CFG"
 1. Press **Enter** at the safety prompt.
 2. Choose your name from the user list, or type `N` to add yourself.
 3. Choose a task, or type `N` to add one. A task has a short name and an instruction sentence.
-4. Press **Space** to start a trial. GELLO: the gripper opens, then the arm keeps its pose and starts following the leader.
+4. Press **Space** to start a trial. GELLO: the gripper opens, then the arm starts following the leader.
 5. Perform the task. End the trial with **→**. It also ends by itself after 60 seconds.
 6. Answer the two questions. The arm has already stopped.
    - `Episode outcome (success/fail):` type `s` or `f`.
    - `Keep the episode? [Y/n]:` press Enter to keep it, or type `n` to delete it. Failed trials are worth keeping.
-7. Press **Space** for the next trial. Press **Esc** when you are done; it asks about the current trial, then ends the session.
+7. Press **Space** for the next trial, or **Esc** to finish.
 
 | Key | During a trial |
 |---|---|
 | **→** | End the trial. |
 | **←** | End the trial and suggest deleting it. |
-| **Esc** | End the trial, ask whether to keep it, and finish the session. |
-| **Ctrl+C** | Emergency exit. Stops the arm and does not save the current trial. |
+| **Esc** | End the trial, ask whether to keep it, and finish. |
+| **Ctrl+C** (in the terminal) | Quit at once; the current trial is not saved. For an emergency, use the red stop button. |
 
-- A session is one user doing one task. To switch user or task, press **Esc** and run the command again.
+- A session is one user doing one task. To switch user or task, finish with **Esc** and run the command again.
 - If a camera or the arm fails during a trial, the arm stops. You can keep the recorded part as a failed trial, and then the program exits.
 - If a camera recorded nothing, the trial can only be kept as `fail`.
-- The profile allows up to 50 kept trials per session and 60 seconds per trial. To change these, edit `num_episodes` and `episode_time_s` in `$CFG`.
+- A session allows up to 50 kept trials of up to 60 seconds each. To change this, edit `num_episodes` and `episode_time_s` in `$CFG`.
 
 ## 7. Where your data goes
 
@@ -174,37 +174,43 @@ uf-camera-record --config_path="$CFG"
     failed_saves/                             # Only if saving a kept trial failed
 ```
 
-Each `episode_*` folder is complete on its own, so you can copy it anywhere. The disk is shared and nearly full; check the free space with `df -h /data` before a long session.
+- Video names: camera 1 is `external_0`, camera 2 is `external_1`, camera 3 is `external_2` and camera 6 is `external_3`.
+- Each `episode_*` folder is complete on its own, so you can copy it anywhere.
+- The disk is shared and nearly full. Check the free space with `df -h /data` before a long session.
 
 ## 8. Troubleshooting
 
 | Message | What to do |
 |---|---|
+| `set teleop.port ...` | Plug in and power the GELLO leader. If it still fails, set its port (end of section 2). |
+| `no read/write permission for ...; check dialout membership` | Ask an administrator to add you to `dialout`, then log out and back in. |
+| `No GELLO motor replies` | Switch on the leader's power supply and check its motor cables. |
+| `Connect exactly one 3Dconnexion SpaceMouse` | Plug in one SpaceMouse (and only one). |
 | `xArm ... is already in use by another teleoperation or recording program` | Another program has the arm, possibly in another account. Close it. |
 | `Another xArm camera preflight or recording is already running` | Wait for it to finish, or close it. |
-| `The camera preview is running, but not as this account's ... service` | Ask the preview's owner (currently `peiqi`) to stop it. See the limitation in section 1. |
-| `Calibration Python was not found` | This account cannot reach the camera project. See the limitation in section 1. |
-| `The collection folder ... does not exist` | An administrator creates it. See section 1. |
+| `The camera preview is running, but not as this account's ... service` | Ask the preview's owner (`peiqi`) to stop it. See the note in section 5. |
+| `Calibration Python was not found` | This account cannot reach the camera tools. See the note in section 5. |
+| `No saved camera selection`, `Saved cameras are not connected` or `The latest preflight did not prepare a usable selection` | Reconnect the cameras if needed, then run `uf-camera-preflight` again. |
+| `The collection folder ... does not exist` | An administrator creates it (section 1). |
 | `Your account cannot write to ...` | Ask an administrator to add you to the `xarm` group, then log out and back in. |
-| `Set teleop.port ...` | Set the GELLO port. See section 2. |
-| `No saved camera selection` or `Saved cameras are not connected` | Reconnect the camera, or run `uf-camera-preflight` again. |
-| `Controller Error code` or the arm will not enable | Open xArm Studio at `http://192.168.1.216:18333`, clear the error, then retry. |
+| `Controller Error code`, or the arm will not enable | Open xArm Studio at `http://192.168.1.216:18333`, clear the error, then retry. |
 
 ## 9. Other setups
 
 **Left arm (`.239`) or both arms.** These use GELLO with the original LeRobot dataset format.
 
-- Profiles: `config/liralab/xarm7_239_gello.yaml` and `config/liralab/dual_xarm7_gello.yaml`.
-- Set each leader's port as in section 2. In the two-arm profile, the second leader is currently unplugged.
-- In the profile, set `dataset.root`, `dataset.repo_id` and `dataset.single_task`, then run:
+1. Set each leader's port in the profile (see the end of section 2).
+2. In the profile, set `dataset.root`, `dataset.repo_id` and `dataset.single_task`.
+3. Run:
 
 ```bash
+CFG=config/liralab/xarm7_239_gello.yaml            # or config/liralab/dual_xarm7_gello.yaml
 uf-camera-preflight --config_path="$CFG"
 uf-camera-record --config_path="$CFG" --format=lerobot            # New dataset
 uf-camera-record --config_path="$CFG" --format=lerobot --resume   # Add to it
 ```
 
-In this format, **→** saves the trial and **←** discards it.
+In this format **→** saves the trial, **←** discards it, and **Esc** discards the trial in progress and exits. These profiles record one 15-second trial per run; change `num_episodes` and `episode_time_s` to record more.
 
 **Another gripper.** The lab dataset format supports only the UFACTORY xArm Gripper (`gripper_type: 1`). For other tools, set `gripper_type` to match and use `--format=lerobot`.
 
