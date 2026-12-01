@@ -342,12 +342,15 @@ def record_saved(args, devices, sdk):
     if args.format == "lerobot":
         check_dataset(config, features, args.resume)
     else:
-        from lerobot_robot_ufactory.scripts._uf_lerobot.episode import camera_setup, validate_profile
+        from lerobot_robot_ufactory.scripts._uf_lerobot.episode import (
+            camera_setup, check_collection_root, validate_profile,
+        )
 
         validate_profile(config)
         root = args.collection_root or os.environ.get("UF_COLLECTION_ROOT")
         if not root:
             raise ValueError("Set UF_COLLECTION_ROOT or pass --collection-root to the shared collection directory.")
+        check_collection_root(Path(root).expanduser().resolve())
         if not sys.stdin.isatty():
             raise ValueError("Episode recording requires an interactive terminal to choose the user, task, and outcome.")
         board_status = preflight["extrinsics"]["status"]

@@ -81,6 +81,7 @@ def hardware(monkeypatch, tmp_path):
         cfg.dataset.episode_time_s = .45
         cfg.dataset.num_episodes = num_episodes
         cfg.display_data = False
+        (tmp_path / "collection").mkdir()  # Created once by the lab administrator.
         archive = collection(tmp_path / "collection", reference_serial)
 
         robot = UFRobot(replace(cfg.robot, cameras={}))
@@ -1222,3 +1223,27 @@ def test_each_configure_restarts_the_slow_leader_sync(monkeypatch):
     robot._cmd_cnt = 50  # Commands from a previous trial.
     robot.configure()
     assert robot._cmd_cnt == 0
+
+
+
+def test_missing_collection_folder_is_not_created(monkeypatch, tmp_path):
+    root = tmp_path / "shared" / "xarm-collection"
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked before checking the folder"))
+    with pytest.raises(ValueError, match="does not exist"):
+        create_session(root)
+    assert not root.exists()
+
+
+def test_shared_files_take_the_collection_folder_group(monkeypatch, tmp_path):
+    root = tmp_path / "collection"
+    root.mkdir()
+    answers = iter(["n", "Collector", "n", "Task", "Instructions"])
+    monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
+    chowned = []
+    monkeypatch.setattr(os, "chown", lambda path, uid, gid: chowned.append((Path(path).name, gid)))
+    folder, _ = create_session(root)
+    group = root.stat().st_gid
+    assert {name for name, gid in chowned if gid == group} >= {".registry.lock", folder.name}
+    for name in ("users.json", "tasks.json", ".registry.lock"):
+        assert (root / name).stat().st_mode & 0o777 == 0o664  # Readable by every lab account.
+    assert folder.stat().st_mode & 0o2775 == 0o2775

@@ -520,6 +520,7 @@ def test_camera_record_defaults_to_episode_with_saved_selection(workflow, monkey
     profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
     root = tmp_path / "shared"
+    root.mkdir()
     monkeypatch.setenv("UF_COLLECTION_ROOT", str(root))
     archive = {"reference_serial": external_serial, "cameras": {
         external_serial: {"T_reference_from_camera": np.eye(4).tolist(),
@@ -540,3 +541,17 @@ def test_camera_record_defaults_to_episode_with_saved_selection(workflow, monkey
     assert args.format == "episode"
     assert cli.run(args) == 0
     assert workflow.events[-2:] == ["record", "restore_preview"]
+
+
+
+def test_record_checks_the_collection_folder_before_pausing_preview(workflow, monkeypatch, tmp_path):
+    profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
+    assert workflow.cli.run(workflow.args()) == 0
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+    monkeypatch.setenv("UF_COLLECTION_ROOT", str(tmp_path / "missing"))
+    args = workflow.cli.parse_args(["--config_path", str(profile), "--state-dir", str(workflow.state)],
+                                   record_only=True)
+    events_before = list(workflow.events)
+    with pytest.raises(ValueError, match="does not exist"):
+        workflow.cli.run(args)
+    assert workflow.events == events_before  # The camera preview was never paused.

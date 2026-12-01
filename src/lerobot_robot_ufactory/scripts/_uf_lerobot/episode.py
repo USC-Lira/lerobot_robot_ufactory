@@ -99,15 +99,35 @@ def camera_setup(chosen, calibration_id, archive):
     return specs
 
 
+def check_collection_root(root):
+    """The shared folder is created once by an administrator, never implicitly by a recorder."""
+    if not root.is_dir():
+        raise ValueError(f"The collection folder {root} does not exist. "
+                         "A lab administrator creates it once; see the setup guide.")
+    if not os.access(root, os.W_OK | os.X_OK):
+        raise ValueError(f"Your account cannot write to {root}. Ask a lab administrator to add you "
+                         "to its group, then log out and back in.")
+    if (root / "meta" / "info.json").exists():
+        raise ValueError("Choose a shared collection root outside any LeRobot dataset.")
+
+
+def share_with_group(path, root, mode):
+    """Give a new shared file or folder the collection folder's group, so every lab account can use it."""
+    try:
+        os.chown(path, -1, root.stat().st_gid)
+    except PermissionError:
+        pass  # Not a member of that group; the folder's setgid bit already set the group.
+    os.chmod(path, mode)
+
+
 @contextmanager
 def registry_lock(root):
     lock_path = root / ".registry.lock"
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o660)
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDONLY, 0o664)
+        share_with_group(lock_path, root, 0o664)
     except FileExistsError:
-        # A group member can open the lock even when the shared directory's
-        # umask originally removed group write permission from existing files.
-        fd = os.open(lock_path, os.O_RDONLY)
+        fd = os.open(lock_path, os.O_RDONLY)  # Read access is enough to lock it.
     with os.fdopen(fd, "rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -134,7 +154,7 @@ def write_registry(path, key, entries):
     temporary = path.with_name(f".{path.name}.{uuid4()}.tmp")
     try:
         write_json(temporary, {key: entries})
-        temporary.chmod(0o660)
+        share_with_group(temporary, path.parent, 0o664)
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
@@ -173,9 +193,7 @@ def select_registry_entry(root, kind):
 
 def create_session(root):
     root = root.expanduser().resolve()
-    if (root / "meta" / "info.json").exists():
-        raise ValueError("Choose a shared collection root outside any LeRobot dataset.")
-    root.mkdir(parents=True, exist_ok=True)
+    check_collection_root(root)
     user = select_registry_entry(root, "user")
     task = select_registry_entry(root, "task")
     start = datetime.now(timezone.utc)
@@ -186,6 +204,7 @@ def create_session(root):
     folder = root / session_id
     folder.mkdir()
     try:
+        share_with_group(folder, root, 0o2775)  # Episodes created inside inherit the group.
         (folder / "episodes").mkdir()
         write_json(folder / "session.json", session)
     except BaseException:
