@@ -348,8 +348,12 @@ def test_cancellation_stops_controller_before_video_drain(hardware, monkeypatch,
 
     monkeypatch.setattr(uf_lerobot_record, "register_keyboard_controls", start_with_cancellation)
     monkeypatch.setattr(episode_rgb.CameraRig, "capture", capture_with_cleanup_check)
-    with pytest.raises(KeyboardInterrupt):
-        run(["n", "Collector", "n", "Task", "Instructions"])
+    if keyboard_interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            run(["n", "Collector", "n", "Task", "Instructions"])
+    else:
+        # Esc stops the arm first, then asks about the trial and ends the run normally.
+        run(["n", "Collector", "n", "Task", "Instructions", "fail", "no"])
     assert list(root.glob("*/episodes/*")) == []
 
 
@@ -415,8 +419,7 @@ def test_escape_prevents_pending_command(hardware, monkeypatch, cancel_at):
     else:
         arm.set_mode.side_effect = lambda _: cancel()
 
-    with pytest.raises(KeyboardInterrupt):
-        record(["n", "Collector", "n", "Task", "Instructions"])
+    record(["n", "Collector", "n", "Task", "Instructions"])
     arm.set_servo_angle.assert_not_called()
     arm.getset_tgpio_modbus_data.assert_not_called()
     assert not list(root.glob("*/episodes/*"))
@@ -595,8 +598,7 @@ def test_escape_during_gello_configuration_prevents_gripper_open(hardware, monke
     monkeypatch.setattr(uf_lerobot_record, "register_keyboard_controls", keyboard)
     robot_module = importlib.import_module("lerobot_robot_ufactory.robots.uf_robot.uf_robot")
     monkeypatch.setattr(robot_module, "time", SimpleNamespace(sleep=cancel_during_wait))
-    with pytest.raises(KeyboardInterrupt):
-        record(["n", "Collector", "n", "Task", "Instructions"])
+    record(["n", "Collector", "n", "Task", "Instructions"])
     arm.set_gripper_position.assert_not_called()
     arm.set_servo_angle.assert_not_called()
     assert not list(root.glob("*/episodes/*"))
@@ -621,7 +623,7 @@ def test_sdk_disconnect_stops_devices_before_review(hardware, monkeypatch, statu
     original_review = uf_lerobot_record.review_episode
 
     def review_after_shutdown(**kwargs):
-        assert kwargs["acquisition_failed"] is True
+        assert kwargs["only_fail"] is True
         arm.set_state.assert_any_call(4)
         arm.disconnect.assert_called_once()
         return original_review(**kwargs)
@@ -766,8 +768,7 @@ def test_escape_stops_first_gello_move_while_controller_is_moving(hardware, monk
         return start(kb_state, **kwargs)
 
     monkeypatch.setattr(uf_lerobot_record, "register_keyboard_controls", start_with_escape)
-    with pytest.raises(KeyboardInterrupt):
-        record(["n", "Collector", "n", "Task", "Instructions"])
+    record(["n", "Collector", "n", "Task", "Instructions", "fail", "no"])  # Discard the stopped trial.
     arm.get_state.assert_called_once()
     arm.set_servo_angle.assert_called_once()
     arm.set_state.assert_any_call(4)
@@ -870,7 +871,7 @@ def test_encoder_failure_keeps_robot_data_and_healthy_view(hardware, monkeypatch
     review = uf_lerobot_record.review_episode
 
     def review_after_stop(**kwargs):
-        assert kwargs["acquisition_failed"] is True
+        assert kwargs["only_fail"] is True
         arm.set_state.assert_any_call(4)
         return review(**kwargs)
 
@@ -1247,3 +1248,50 @@ def test_shared_files_take_the_collection_folder_group(monkeypatch, tmp_path):
     for name in ("users.json", "tasks.json", ".registry.lock"):
         assert (root / name).stat().st_mode & 0o777 == 0o664  # Readable by every lab account.
     assert folder.stat().st_mode & 0o2775 == 0o2775
+
+
+
+def test_success_is_not_offered_when_a_camera_recorded_no_frames(hardware):
+    run, _, root = hardware("spacemouse", empty_cameras=("external_1",))
+    # "success" is refused, Enter takes the default (fail), and the trial is kept.
+    run(["n", "Collector", "n", "Task", "Instructions", "success", "", "yes"])
+    folder, = root.glob("*/episodes/*")
+    metadata = json.loads((folder / "metadata.json").read_text())
+    assert metadata["outcome"] == "fail" and "external_1" in metadata["missing_rgb"]
+    validate_episode(folder)
+
+
+def test_escape_asks_about_the_current_trial_and_can_keep_it(hardware, monkeypatch):
+    run, arm, root = hardware("gello")
+    start = uf_lerobot_record.register_keyboard_controls
+
+    def start_with_escape(kb_state, **kwargs):
+        def servo(**_kwargs):
+            if arm.set_servo_angle.call_count == 3:
+                kb_state.set_event("exit")
+            return APIState.NORMAL
+
+        arm.set_servo_angle.side_effect = servo
+        return start(kb_state, **kwargs)
+
+    monkeypatch.setattr(uf_lerobot_record, "register_keyboard_controls", start_with_escape)
+    run(["n", "Collector", "n", "Task", "Instructions", "success", "yes"])
+    folder, = root.glob("*/episodes/*")
+    assert json.loads((folder / "metadata.json").read_text())["num_timesteps"] == 3
+    arm.disconnect.assert_called_once()  # The arm was stopped before the question.
+
+
+def test_a_kept_trial_that_fails_to_save_is_moved_aside_not_deleted(hardware, monkeypatch):
+    from lerobot_robot_ufactory.scripts._uf_lerobot import episode as episode_module
+
+    run, _, root = hardware("gello")
+
+    def broken_validation(folder, session=None):
+        raise ValueError("Episode validation failed: simulated")
+
+    monkeypatch.setattr(episode_module, "validate_episode", broken_validation)
+    with pytest.raises(ValueError, match="simulated"):
+        run(["n", "Collector", "n", "Task", "Instructions", "success", "yes"])
+    assert not list(root.glob("*/episodes/*"))
+    kept, = root.glob("*/failed_saves/episode_000000-*")
+    assert (kept / "trajectory.h5").is_file() and (kept / "metadata.json").is_file()

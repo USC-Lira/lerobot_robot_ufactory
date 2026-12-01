@@ -433,6 +433,27 @@ class Episode:
             yield np.full(desc["sample_shape"], np.nan) if desc["dtype"] == "float64" else 0, -1, False
 
     def finalize(self, outcome, camera_results, duration_ns):
+        """Write, validate and publish the episode the operator chose to keep."""
+        try:
+            self._write(outcome, camera_results, duration_ns)
+        except BaseException:
+            self._keep_failed_save()
+            raise
+
+    def _keep_failed_save(self):
+        # The operator asked to keep this trial: move it aside rather than delete it.
+        if not self.temporary.exists():
+            return
+        target = self.final.parent.parent / "failed_saves" / f"{self.final.name}-{self.episode_id[:8]}"
+        try:
+            target.parent.mkdir(exist_ok=True)
+            self.temporary.rename(target)
+        except OSError:
+            logging.exception("Could not move the unsaved trial out of %s", self.temporary)
+            return
+        logging.error("Saving %s failed. Its recorded files were kept in %s", self.final.name, target)
+
+    def _write(self, outcome, camera_results, duration_ns):
         frames = {
             "robot_base": {"description": "xArm controller base frame"},
             "tcp": {"description": "xArm controller-reported tool center point"},

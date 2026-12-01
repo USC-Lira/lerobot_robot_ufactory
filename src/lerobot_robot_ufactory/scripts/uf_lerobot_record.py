@@ -312,28 +312,31 @@ def record(
                                 episode.acquisition_error = {"type": type(acquisition_error).__name__,
                                                              "message": str(acquisition_error)}
                                 logging.error("Acquisition stopped: %s", acquisition_error)
-                            if kb_state.get_event("exit"):
-                                break
                             if listener is not None:
                                 listener.stop()
                                 listener = None
                             if episode.steps:
+                                camera_results = cameras.results(videos, episode.duration_ns)
+                                frameless = [camera_id for camera_id, result in camera_results.items()
+                                             if not result["timestamps"]]
+                                if frameless:
+                                    print(f"No video frames from {', '.join(frameless)}: "
+                                          "this trial can only be kept as fail.")
                                 outcome, keep = review_episode(
                                     default_discard=kb_state.get_event("rerecord_episode"),
                                     command_failed=bool(episode.command_failures),
-                                    acquisition_failed=acquisition_error is not None,
+                                    only_fail=acquisition_error is not None or bool(frameless),
                                 )
                                 if keep:
-                                    camera_results = cameras.results(videos, episode.duration_ns)
                                     episode.finalize(outcome, camera_results, episode.duration_ns)
                                     recorded_episodes += 1
-                                    print(f"[Episode {number}] save finish", flush=True)
+                                    print(f"[Episode {number}] saved", flush=True)
                             else:
                                 print("Episode stopped before the first control step. Nothing was saved.")
                         if acquisition_error is not None:
                             raise acquisition_error
-                        if devices_closed:
-                            break  # The arm did not confirm its stop; the error is raised below.
+                        if kb_state.get_event("exit") or devices_closed:
+                            break  # Esc, or the arm did not confirm its stop (raised below).
                         if recorded_episodes < cfg.dataset.num_episodes:
                             kb_state.set_event("recorded", False)
                             kb_state.set_event("rerecord_episode", False)
@@ -408,13 +411,13 @@ def record(
                 logging.warning('No episodes saved — skipping push to hub')
         if collection is not None and shutdown_errors:
             raise ConnectionError(f"Device shutdown failed: {shutdown_errors[0]}") from shutdown_errors[0]
-    if collection is not None and kb_state.get_event("exit"):
-        raise KeyboardInterrupt
+    if collection is not None:
+        print(f"Saved {recorded_episodes} trial(s) in {session_dir / 'episodes'}")
     return dataset
 
-def review_episode(*, default_discard, command_failed, acquisition_failed):
-    allowed = ("fail",) if acquisition_failed else ("success", "fail")
-    default = "fail" if (command_failed or acquisition_failed) else ""
+def review_episode(*, default_discard, command_failed, only_fail):
+    allowed = ("fail",) if only_fail else ("success", "fail")
+    default = "fail" if (command_failed or only_fail) else ""
     while True:
         answer = input(f"Episode outcome ({'/'.join(allowed)}){' [fail]' if default else ''}: ").strip().lower()
         outcome = {"s": "success", "f": "fail"}.get(answer, answer) or default
