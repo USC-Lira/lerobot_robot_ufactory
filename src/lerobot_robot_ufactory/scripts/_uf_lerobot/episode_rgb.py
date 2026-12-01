@@ -71,7 +71,9 @@ class RGBVideo:
                     try:
                         image = self.pending.get(timeout=0.05)
                     except Empty:
-                        if self.stop.is_set():
+                        # A last frame may arrive between the timeout and the stop check.
+                        # Nothing is added once stop is set, so re-check the queue too.
+                        if self.stop.is_set() and self.pending.empty():
                             break
                         continue
                     frame = av.VideoFrame.from_ndarray(image, format="rgb24")

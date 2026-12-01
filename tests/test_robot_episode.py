@@ -11,9 +11,11 @@ from contextlib import contextmanager
 from dataclasses import replace
 from itertools import chain, repeat
 from pathlib import Path
+from queue import Empty, Queue
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
+import av
 import h5py
 import numpy as np
 import pytest
@@ -1141,3 +1143,41 @@ def test_failed_first_gripper_read_does_not_close_the_gripper(monkeypatch):
     robot.send_action(teleop.get_action())
     packet = arm.getset_tgpio_modbus_data.call_args.args[0]
     assert struct.unpack(">i", bytes(packet[7:11]))[0] == 800  # Stays open (800 = open, 0 = closed).
+
+
+
+class _PreemptedAfterEmpty(Queue):
+    """Lets other threads run right after get() decides the queue is empty."""
+
+    hook = None
+
+    def get(self, block=True, timeout=None):
+        try:
+            return super().get(block, timeout)
+        except Empty:
+            hook, self.hook = self.hook, None
+            if hook is not None:
+                hook()
+            raise
+
+
+def test_encoder_writes_a_frame_queued_just_before_stop(tmp_path):
+    spec = {"id": "external_1", "fps": 15, "intrinsics": {"image_size": [64, 48]}}
+    video = episode_rgb.RGBVideo(tmp_path / "external_1.mp4", spec)
+    video.pending = _PreemptedAfterEmpty(maxsize=video.pending.maxsize)
+    image = np.full((48, 64, 3), 128, np.uint8)
+    with video:
+        for number in range(3):
+            video.add(image, number * 66_000_000, number, False)
+        while not video.pending.empty():
+            time.sleep(0.01)
+
+        def final_frame_then_episode_end():
+            video.add(image, 3 * 66_000_000, 3, False)
+            video.stop.set()
+
+        video.pending.hook = final_frame_then_episode_end
+    with av.open(str(tmp_path / "external_1.mp4")) as container:
+        decoded = sum(1 for _ in container.decode(video=0))
+    assert video.error is None
+    assert len(video.timestamps) == decoded == 4
