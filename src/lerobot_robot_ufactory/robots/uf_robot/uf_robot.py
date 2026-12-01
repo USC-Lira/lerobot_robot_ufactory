@@ -24,6 +24,7 @@ from xarm.x3.code import APIState
 
 ## Configurations:
 INIT_SYNC_JOINT_VELOCITY_RAD = 0.2
+INIT_SYNC_COMMANDS = 20  # Joint commands at the slow speed after each (re)configure.
 POSITION_MOVE_TIMEOUT_S = 30.0
 POSITION_MOVE_POLL_S = 0.05
 RT_FEEDBACK_MAX_AGE_NS = 100_000_000
@@ -310,6 +311,7 @@ class UFRobot(Robot, Thread):
             return
 
     def _configure_hardware(self, call, move) -> None:
+        self._cmd_cnt = 0  # Every (re)start syncs to the leader slowly again.
         call(self.real_arm.motion_enable)
         call(self.real_arm.clean_error)
         call(self.real_arm.set_mode, 0)  # set to idle mode
@@ -590,7 +592,7 @@ class UFRobot(Robot, Thread):
         if self._control_space == "joint":
             # first sync with gello or other control device SLOWLY!
             jnt_spd = (min(INIT_SYNC_JOINT_VELOCITY_RAD, self._max_joint_velocity)
-                       if self._cmd_cnt < 20 else self._max_joint_velocity)
+                       if self._cmd_cnt < INIT_SYNC_COMMANDS else self._max_joint_velocity)
             first_joint_command = self._cmd_cnt == 0
             cancellable_wait = first_joint_command and self.capture_episode_signals and stop_requested is not None
 

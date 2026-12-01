@@ -1181,3 +1181,44 @@ def test_encoder_writes_a_frame_queued_just_before_stop(tmp_path):
         decoded = sum(1 for _ in container.decode(video=0))
     assert video.error is None
     assert len(video.timestamps) == decoded == 4
+
+
+def test_fresh_feedback_received_just_before_start_is_kept_at_step_0(hardware, monkeypatch):
+    run, _, root = hardware("spacemouse")
+    robot = uf_lerobot_record.make_robot_from_config(None)
+    read = UFRobot.get_observation.__get__(robot)
+
+    def observation_from_periodic_report():
+        robot.rt_receive_ns = time.monotonic_ns() - 4_000_000  # The latest packet is 4 ms old.
+        return read()
+
+    monkeypatch.setattr(robot, "get_observation", observation_from_periodic_report)
+    run(["n", "Collector", "n", "Task", "Instructions", "success", "yes"])
+    folder, = root.glob("*/episodes/*")
+    with h5py.File(folder / "trajectory.h5") as h5:
+        assert h5["observation/arm/joint_position/valid"][:].all()
+        assert h5["observation/arm/ee_pose/valid"][:].all()
+    validate_episode(folder)
+
+
+def test_slow_start_metadata_never_exceeds_the_profile_speed(hardware):
+    run, arm, root = hardware("gello")
+    run(["n", "Collector", "n", "Task", "Instructions", "success", "yes"])
+    folder, = root.glob("*/episodes/*")
+    arm_control = next(c for c in json.loads((folder / "metadata.json").read_text())["control"]
+                       if c["component_id"] == "arm")
+    sent = {c.kwargs["speed"] for c in arm.set_servo_angle.call_args_list}
+    assert arm_control["initial_speed_limit_rad_s"] == arm_control["max_speed_rad_s"] == pytest.approx(np.radians(10))
+    assert np.allclose(sorted(sent), [np.radians(10)])
+
+
+def test_each_configure_restarts_the_slow_leader_sync(monkeypatch):
+    from lerobot_robot_ufactory.robots.uf_robot import uf_robot
+    from lerobot_robot_ufactory.robots.uf_robot.uf_robot_config import UFRobotConfig
+
+    monkeypatch.setattr(uf_robot.time, "sleep", lambda s: None)
+    robot = UFRobot(UFRobotConfig(robot_dof=7, control_space="joint", gripper_type=0, start_joints=None))
+    robot.real_arm = Mock(error_code=0, get_err_warn_code=Mock(return_value=(0, [0, 0])))
+    robot._cmd_cnt = 50  # Commands from a previous trial.
+    robot.configure()
+    assert robot._cmd_cnt == 0

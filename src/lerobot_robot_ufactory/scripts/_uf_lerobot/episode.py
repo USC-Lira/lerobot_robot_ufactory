@@ -14,6 +14,8 @@ import av
 import h5py
 import numpy as np
 
+from lerobot_robot_ufactory.robots.uf_robot.uf_robot import INIT_SYNC_COMMANDS, INIT_SYNC_JOINT_VELOCITY_RAD
+
 SETUP_ID = "liralab_xarm7_right"
 RIGHT_ARM_ID = "arm216"
 RIGHT_ARM_IP = "192.168.1.216"
@@ -252,8 +254,9 @@ def describe_signals(robot, fps):
         if name == "joint_position":
             control.update(
                 sdk_method="set_servo_angle", joint_order_reference="robots.robot_0.components.arm.joint_names",
-                max_speed_rad_s=robot._max_joint_velocity, initial_speed_limit_rad_s=0.2,
-                initial_speed_limited_steps=20,
+                max_speed_rad_s=robot._max_joint_velocity,
+                initial_speed_limit_rad_s=min(INIT_SYNC_JOINT_VELOCITY_RAD, robot._max_joint_velocity),
+                initial_speed_limited_steps=INIT_SYNC_COMMANDS,
             )
         if name == "ee_pose":
             control.update(sdk_method="set_position_aa", reference_frame="robot_base",
@@ -399,7 +402,8 @@ class Episode:
                 value, stamp, valid = sample
                 relative = stamp - self.origin_ns
                 if key.startswith("observation/"):
-                    valid = valid and relative >= 0 and 0 <= step_ns - stamp <= MAX_AGE_NS
+                    # May be slightly negative: received just before the episode started.
+                    valid = valid and 0 <= step_ns - stamp <= MAX_AGE_NS
                 if annotation:
                     value = 1
                 elif key.endswith("/ee_pose") and np.isfinite(value).all():
@@ -464,7 +468,8 @@ class Episode:
             "timebase": {"unit": "ns", "origin": "episode_start", "clock": "host_monotonic",
                          "step_timestamp_path": "/steps/timestamp_ns",
                          "step_timestamp_semantics": "observation_selection_before_action",
-                         "nominal_control_rate_hz": self.fps, "sources": clocks},
+                         "nominal_control_rate_hz": self.fps, "sources": clocks,
+                         "negative_timestamps": "observations received shortly before the episode start"},
             "frames": frames, "transforms": transforms,
             "command_failures": self.command_failures,
         }
@@ -596,7 +601,9 @@ def validate_episode(folder, session=None):
             require(values.shape == (n, *desc["sample_shape"]) and values.dtype == np.dtype(desc["dtype"])
                     and times.shape == valid.shape == (n,) and times.dtype == np.int64
                     and valid.dtype == np.bool_, f"{key} shape or type")
-            require(np.isfinite(values[valid]).all() and np.all(times[valid] >= 0)
+            # Observations may precede the episode start by up to their freshness limit.
+            earliest = -desc["max_age_ns"] if key.startswith("observation/") else 0
+            require(np.isfinite(values[valid]).all() and np.all(times[valid] >= earliest)
                     and np.all(times[valid] <= duration), f"{key} sample validity")
             for frame_name in (desc.get("reference_frame"), desc.get("body_frame")):
                 require(frame_name is None or frame_name in metadata["frames"], f"{key} reference frame")
