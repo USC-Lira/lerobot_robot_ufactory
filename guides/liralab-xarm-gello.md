@@ -186,7 +186,7 @@ uf-camera-record --config_path="$CFG"
 | `no read/write permission for ...; check dialout membership` | Ask an administrator to add you to `dialout`, then log out and back in. |
 | `No GELLO motor replies` | Switch on the leader's power supply and check its motor cables. |
 | `Connect exactly one 3Dconnexion SpaceMouse` | Plug in one SpaceMouse (and only one). |
-| `xArm ... is already in use by another teleoperation or recording program` | Another program has the arm, possibly in another account. Close it. |
+| `xArm ...` or `GELLO ... is already in use by another teleoperation or recording program` | Another program is using the arm or the leader, possibly in another account. Close it. |
 | `Another xArm camera preflight or recording is already running` | Wait for it to finish, or close it. |
 | `The camera preview is running, but not as this account's ... service` | Ask the preview's owner (`peiqi`) to stop it. See the note in section 5. |
 | `Calibration Python was not found` | This account cannot reach the camera tools. See the note in section 5. |
