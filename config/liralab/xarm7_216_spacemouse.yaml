@@ -37,8 +37,8 @@ dataset:
   no_stamp: true
   single_task: SpaceMouse teleoperation test
   fps: 30
-  episode_time_s: 15
+  episode_time_s: 60 # Per trial; end a trial early with the right arrow.
   reset_time_s: 5
-  num_episodes: 1
+  num_episodes: 50 # Kept trials per session; Esc ends the session sooner.
   push_to_hub: false
   streaming_encoding: true

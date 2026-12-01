@@ -1,50 +1,29 @@
-# LIRA Lab: xArm7 + GELLO
+# LIRA Lab: xArm7 teleoperation and data collection
 
-GELLO teleoperation and LeRobot data collection for the lab's two xArm7 arms.
+Teleoperate the lab's xArm7 arms with a GELLO leader arm or a SpaceMouse, and record trials in the lab's dataset format.
 
-Start with the [setup guide](guides/liralab-xarm-gello.md) for account creation, serial permissions, installation, and hardware configuration. The illustrated version is on [Notion](https://app.notion.com/p/407017f4566081cbaa38e2a6ced8cb8b).
+**Start here:** [LIRA Lab xArm7 Guide](guides/liralab-xarm-gello.md). It covers account setup, installation, teleoperation, camera selection, recording, and troubleshooting.
 
-## Configurations
+## Profiles
 
-- [Arm 192.168.1.216](config/liralab/xarm7_216_gello.yaml)
-- [Arm 192.168.1.239](config/liralab/xarm7_239_gello.yaml)
-- [Both arms](config/liralab/dual_xarm7_gello.yaml)
+| Profile | Arm | Controller | Recording format |
+|---|---|---|---|
+| [xarm7_216_gello.yaml](config/liralab/xarm7_216_gello.yaml) | Right, `192.168.1.216` | GELLO | Lab episodes (default) |
+| [xarm7_216_spacemouse.yaml](config/liralab/xarm7_216_spacemouse.yaml) | Right, `192.168.1.216` | SpaceMouse | Lab episodes (default) |
+| [xarm7_239_gello.yaml](config/liralab/xarm7_239_gello.yaml) | Left, `192.168.1.239` | GELLO | LeRobot (`--format=lerobot`) |
+| [dual_xarm7_gello.yaml](config/liralab/dual_xarm7_gello.yaml) | Both | Two GELLOs | LeRobot (`--format=lerobot`) |
 
-Set the GELLO USB paths and match the tool and camera settings to the current hardware before running.
+## Commands
 
-## Quick reference
+| Command | Purpose |
+|---|---|
+| `uf-robot-teleop --config_path=PROFILE` | Teleoperate without recording. |
+| `uf-camera-preflight --config_path=PROFILE` | Choose the cameras to record; optionally check them. |
+| `uf-camera-record --config_path=PROFILE` | Record trials with the chosen cameras. |
 
-After completing setup:
+## Tests
 
-```bash
-cd ~/code/lerobot_robot_ufactory
-source .venv/bin/activate
-CFG=config/liralab/dual_xarm7_gello.yaml
-uf-robot-teleop --config_path="$CFG" --check-config
-uf-lerobot-record --config_path="$CFG" --check-config
-```
-
-Configuration checks do not open hardware.
-
-Teleoperate from a workstation desktop terminal:
-
-```bash
-uf-robot-teleop --config_path="$CFG"
-```
-
-**Enter** enables the arms and initializes/opens attached grippers. **Space** starts/pauses tracking; **Esc** exits.
-
-Exit teleoperation before recording:
-
-```bash
-uf-lerobot-record --config_path="$CFG"
-```
-
-**Space** starts, **Right** saves, **Left** discards, **Esc** exits. Add `-r` to append to an existing dataset.
-
-## Validation
-
-CPU installation, camera I/O, and offline tests for recording/resuming synthetic data have passed. Live teleoperation and recording with real hardware still need onsite validation.
+The tests use simulated hardware and never open a real arm. On the workstation: `uv pip install -e ".[dev]"`, then `python -m pytest tests`.
 
 ## Upstream and license
 

@@ -139,6 +139,7 @@ def test_real_record_and_resume_with_cartesian_actions(monkeypatch, tmp_path):
     cfg.dataset.root = tmp_path / "spacemouse"
     cfg.dataset.fps = 10
     cfg.dataset.episode_time_s = 0.15
+    cfg.dataset.num_episodes = 1
     cfg.dataset.num_image_writer_processes = 0
     cfg.dataset.num_image_writer_threads_per_camera = 1
     cfg.dataset.encoder_threads = 1
