@@ -1,6 +1,5 @@
 #!/usr/bin/env python
 
-import os
 import time
 import math
 import logging
@@ -13,7 +12,7 @@ from contextlib import ExitStack
 from lerobot.robots import Robot
 from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot_robot_ufactory.devices.pika import PikaDevice
-from lerobot_robot_ufactory.utils.system_lock import LockBusy, acquire_lock
+from lerobot_robot_ufactory.utils.system_lock import LockBusy, acquire_lock, release_lock
 from .uf_robot_config import UFRobotConfig
 from xarm.wrapper import XArmAPI
 from xarm.core.utils import convert
@@ -676,7 +675,7 @@ class UFRobot(Robot, Thread):
         finally:
             self._is_connected = False
             if self._arm_lock is not None:
-                os.close(self._arm_lock)
+                release_lock(self._arm_lock)
                 self._arm_lock = None
 
     @property

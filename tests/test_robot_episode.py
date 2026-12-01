@@ -1078,33 +1078,43 @@ def test_camera_failure_during_first_gello_move_stops_arm_before_gripper(hardwar
     assert json.loads((folder / "metadata.json").read_text())["outcome"] == "fail"
 
 
+@contextmanager
+def held_by_another_program(name):
+    """Hold a system lock through a separate open file, as another process would."""
+    import fcntl
+
+    from lerobot_robot_ufactory.utils import system_lock
+
+    with open(system_lock.lock_path(name), "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
 def test_one_arm_cannot_be_opened_by_two_programs(monkeypatch):
     from lerobot_robot_ufactory.robots.uf_robot import uf_robot
     from lerobot_robot_ufactory.robots.uf_robot.uf_robot_config import UFRobotConfig
 
-    first = uf_robot.acquire_arm_lock("192.168.1.216")
-    other_arm = uf_robot.acquire_arm_lock("192.168.1.239")
     sdk = Mock()
     monkeypatch.setattr(uf_robot, "XArmAPI", sdk)
     robot = UFRobot(UFRobotConfig(robot_ip="192.168.1.216", robot_dof=7))
-    with pytest.raises(ConnectionError, match="already in use"):
-        robot.connect()
+    with held_by_another_program("xarm-192.168.1.216"):
+        with pytest.raises(ConnectionError, match="already in use"):
+            robot.connect()
     sdk.assert_not_called()  # Refused before any controller connection was made.
-    os.close(first)
-    os.close(other_arm)
-    again = uf_robot.acquire_arm_lock("192.168.1.216")
-    os.close(again)
 
 
 def test_disconnect_releases_the_arm_lock(monkeypatch):
     from lerobot_robot_ufactory.robots.uf_robot import uf_robot
     from lerobot_robot_ufactory.robots.uf_robot.uf_robot_config import UFRobotConfig
+    from lerobot_robot_ufactory.utils import system_lock
 
     monkeypatch.setattr(uf_robot, "XArmAPI", Mock(return_value=Mock(connected=False)))
     robot = UFRobot(UFRobotConfig(robot_ip="192.168.1.216", robot_dof=7))
     with pytest.raises(ConnectionError):
         robot.connect()  # The controller is unreachable; cleanup must free the lock.
-    os.close(uf_robot.acquire_arm_lock("192.168.1.216"))
+    assert system_lock._held == {}
+    with held_by_another_program("xarm-192.168.1.216"):
+        pass
 
 
 def test_gripper_fault_mid_episode_is_kept_as_failed_trial(hardware):
@@ -1341,3 +1351,30 @@ def test_keys_pressed_during_the_trial_are_dropped_before_the_review(monkeypatch
     assert uf_lerobot_record.review_episode(default_discard=False, command_failed=False,
                                             only_fail=False) == ("success", True)
     assert flushed == [termios.TCIFLUSH]
+
+
+
+def test_teleop_refuses_a_busy_arm_before_opening_the_gello(monkeypatch):
+    from lerobot_robot_ufactory.scripts import uf_robot_teleop
+    from test_liralab_gello import config
+
+    cfg = config(monkeypatch, "xarm7_216_gello.yaml", uf_robot_teleop)
+    opened = []
+    teleop = Mock(connect=lambda: opened.append("GELLO port opened"))
+    monkeypatch.setattr(uf_robot_teleop, "make_teleoperator_from_config", lambda c: teleop)
+    monkeypatch.setattr(uf_robot_teleop, "make_robot_from_config", lambda c: Mock())
+    with held_by_another_program("xarm-192.168.1.216"):
+        with pytest.raises(ConnectionError, match="already in use"):
+            uf_robot_teleop.teleop_loop(cfg)
+    assert opened == []
+
+
+def test_recording_refuses_a_busy_gello_before_creating_a_session(hardware):
+    run, _, root = hardware("gello")
+    from lerobot_robot_ufactory.utils.gello_setup import lock_devices  # noqa: F401  (same lock names)
+
+    port = Path("/dev/serial/by-id/usb-FTDI_USB__-__Serial_Converter_FT8ISRWA-if00-port0").resolve()
+    with held_by_another_program(f"gello-{port}"):
+        with pytest.raises(ConnectionError, match="GELLO .* already in use"):
+            run(["n", "Collector", "n", "Task", "Instructions"])
+    assert not list(root.glob("liralab_xarm7_right__*"))  # No empty session folder was left behind.

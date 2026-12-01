@@ -26,7 +26,7 @@ from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
 from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
 from lerobot_robot_ufactory.utils.gello_setup import (
-    check_and_confirm_start, close_devices, enable_arm, hold_arm,
+    check_and_confirm_start, close_devices, enable_arm, hold_arm, lock_devices, release_locks,
 )
 
 
@@ -103,7 +103,10 @@ def record(
             shutdown_errors.extend(close_devices(robot, teleop))
             devices_closed = True
 
+    device_locks = []
     try:
+        # Before anything is opened or created: the GELLO driver kills other port users.
+        device_locks = lock_devices(cfg)
         if collection is not None:
             session_dir, session = create_session(Path(collection["root"]))
             cameras = resources.enter_context(CameraRig(collection["cameras"], collection["board_status"]))
@@ -396,7 +399,10 @@ def record(
                 if listener is not None:
                     listener.stop()
             finally:
-                resources.close()
+                try:
+                    resources.close()
+                finally:
+                    release_locks(device_locks)
 
         if dataset:
             dataset.finalize()

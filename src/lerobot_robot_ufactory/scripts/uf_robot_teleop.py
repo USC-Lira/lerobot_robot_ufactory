@@ -27,7 +27,7 @@ from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 from lerobot_robot_ufactory.utils.gello_setup import (
-    check_and_confirm_start, close_devices, enable_arm, hold_arm,
+    check_and_confirm_start, close_devices, enable_arm, hold_arm, lock_devices, release_locks,
 )
 
 
@@ -57,6 +57,7 @@ def teleop_loop(cfg: TeleopConfig):
     teleop_action_processor, robot_action_processor, robot_observation_processor = make_default_processors()
 
     listener = None
+    device_locks = lock_devices(cfg)  # Before opening the GELLO: its driver kills other port users.
     try:
         teleop.connect()
         robot.connect()
@@ -165,9 +166,12 @@ def teleop_loop(cfg: TeleopConfig):
             robot.send_action(robot_action_to_send)
     finally:
         print('\n********** Teleop Control Loop Exit **********')
-        close_devices(robot, teleop)
-        if listener is not None:
-            listener.stop()
+        try:
+            close_devices(robot, teleop)
+            if listener is not None:
+                listener.stop()
+        finally:
+            release_locks(device_locks)
 
 @parser.wrap()
 def get_cfg(cfg: TeleopConfig) -> TeleopConfig:

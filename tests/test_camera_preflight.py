@@ -576,15 +576,21 @@ def test_preview_owned_by_another_account_blocks_camera_use():
     assert calls == ["is-active"]
 
 
-def test_camera_operations_are_exclusive_across_state_folders(tmp_path):
+def test_camera_operations_are_exclusive_across_accounts(tmp_path):
+    import fcntl
+
     from lerobot_robot_ufactory.scripts import uf_camera_preflight as cli
-    # Two accounts have different state folders but share the cameras.
-    with cli.operation_lock(tmp_path / "alice"):
+    from lerobot_robot_ufactory.utils import system_lock
+
+    # Another account's preflight (its own state folder, its own process) holds the cameras.
+    with open(system_lock.lock_path("xarm-cameras"), "a") as other:
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(RuntimeError, match="already running"):
             with cli.operation_lock(tmp_path / "bob"):
                 pytest.fail("Two camera operations ran at once")
     with cli.operation_lock(tmp_path / "bob"):
-        pass  # Released when the first one finished.
+        pass  # Free once the other one finished.
+    assert system_lock._held == {}
 
 
 

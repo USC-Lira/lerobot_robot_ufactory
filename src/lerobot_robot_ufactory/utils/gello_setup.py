@@ -99,6 +99,42 @@ def confirm_gello_start(cfg):
     )
 
 
+def lock_devices(cfg):
+    """Lock every arm and GELLO port in cfg before opening any of them; returns the held locks.
+
+    Must come first: the GELLO driver kills (SIGKILL) any program that has its port open, which
+    would leave that program's arm running with no cleanup.
+    """
+    from lerobot_robot_ufactory.utils.system_lock import LockBusy, acquire_lock, release_lock
+
+    robot = cfg.robot
+    robots = list(robot.robots.values()) if getattr(robot, "robots", None) else [robot]
+    teleop = cfg.teleop
+    teleops = list(teleop.teleops.values()) if getattr(teleop, "teleops", None) else [teleop]
+    wanted = [(f"xarm-{r.robot_ip}", f"xArm {r.robot_ip}") for r in robots if getattr(r, "robot_ip", None)]
+    wanted += [(f"gello-{Path(t.port).expanduser().resolve()}", f"GELLO {t.port}")
+               for t in teleops if getattr(t, "port", None)]
+    held = []
+    try:
+        for name, label in wanted:
+            try:
+                held.append(acquire_lock(name))
+            except LockBusy:
+                raise ConnectionError(f"{label} is already in use by another teleoperation or recording "
+                                      "program (possibly from another account). Close that program first.") from None
+    except BaseException:
+        release_locks(held)
+        raise
+    return held
+
+
+def release_locks(held):
+    from lerobot_robot_ufactory.utils.system_lock import release_lock
+
+    for name in reversed(held):
+        release_lock(name)
+
+
 def check_and_confirm_start(cfg, *, check_only=False):
     """Report a configuration problem in one line instead of a traceback.
 
