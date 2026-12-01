@@ -570,6 +570,29 @@ def require_signal_convention(key, desc, setup_id):
 
 
 def validate_episode(folder, session=None):
+    """Check an episode folder against the dataset requirements before it is published."""
+    try:
+        _validate_episode(folder, session)
+    except (KeyError, TypeError, IndexError, FileNotFoundError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Episode validation failed: missing or malformed {exc!r}") from exc
+
+
+def declared_files(metadata):
+    """Every HDF5 dataset and video file the metadata declares, and nothing else."""
+    datasets = {"steps/timestamp_ns"}
+    for key in metadata["signals"]:
+        datasets |= {f"{key}/value", f"{key}/timestamp_ns", f"{key}/valid"}
+    videos = set()
+    for camera in metadata["cameras"].values():
+        rgb = camera["modalities"]["rgb"]
+        group = rgb["hdf5_group"].lstrip("/")
+        datasets |= {f"{group}/timestamp_ns", f"{group}/frame_index",
+                     rgb["timestamp_source_path"].lstrip("/"), rgb["step_frame_index_path"].lstrip("/")}
+        videos.add(rgb["file"])
+    return datasets, videos
+
+
+def _validate_episode(folder, session):
     metadata = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
     n, duration = metadata["num_timesteps"], metadata["duration_ns"]
     for field in ("episode_id", "session_id", "setup_id", "user_id", "user_name", "started_at_utc"):
@@ -629,13 +652,26 @@ def validate_episode(folder, session=None):
     require({control["action_stream"] for control in controls}
             == {key for key in metadata["signals"] if key.startswith("action/")}, "declared action streams")
 
+    expected_datasets, expected_videos = declared_files(metadata)
+    videos = folder / "videos"
+    present_videos = {f"videos/{path.name}" for path in videos.iterdir()} if videos.is_dir() else set()
+    require(present_videos == expected_videos, "video files match the registered cameras")
+    joint_names = {robot_id: robot["components"].get("arm", {}).get("joint_names")
+                   for robot_id, robot in metadata["robots"].items()}
+
     with h5py.File(folder / "trajectory.h5") as trajectory:
+        present = set()
+        trajectory.visititems(lambda name, item: present.add(name) if isinstance(item, h5py.Dataset) else None)
+        require(present == expected_datasets, "trajectory.h5 holds exactly the declared streams "
+                "(no RGB pixels or undeclared data)")
         steps = trajectory["steps/timestamp_ns"][:]
         require(steps.dtype == np.int64 and steps.shape == (n,) and np.all(np.diff(steps) > 0)
                 and 0 <= steps[0] <= steps[-1] <= duration, "control step timing")
         for key, desc in metadata["signals"].items():
             require(desc["hdf5_group"] == "/" + key, f"{key} signal path")
             require_signal_convention(key, desc, metadata["setup_id"])
+            if desc.get("component_id") == "arm" and key.rsplit("/", 1)[-1].startswith("joint_"):
+                require(desc["labels"] == joint_names.get(desc["robot_id"]), f"{key} joint order")
             group = trajectory[desc["hdf5_group"]]
             values, times, valid = (group[field][:] for field in ("value", "timestamp_ns", "valid"))
             require(values.shape == (n, *desc["sample_shape"]) and values.dtype == np.dtype(desc["dtype"])
@@ -659,7 +695,10 @@ def validate_episode(folder, session=None):
                         and np.all(np.diff(times[valid]) >= 0), f"{key} observation timing")
             if key.startswith("action/"):
                 submitted = times >= 0
-                require(np.all(times[submitted] >= steps[submitted]) and np.all(times[submitted] <= duration)
+                # Each action is submitted within its own step: after it starts, before the next.
+                before_next = np.append(steps[1:], duration + 1)
+                require(np.all(times[submitted] >= steps[submitted])
+                        and np.all(times[submitted] < before_next[submitted])
                         and np.all(np.diff(times[submitted]) > 0), f"{key} submission timing")
             if action_key := desc.get("aligned_action_stream"):
                 action = trajectory[action_key]

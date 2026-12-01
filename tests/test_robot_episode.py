@@ -980,7 +980,7 @@ def test_validator_enforces_required_xarm_signal_semantics(hardware, defect):
 @pytest.mark.parametrize("defect, reason", [
     ("matrix_timestamps", "frame timing"),
     ("host_only_capture_time", "clock source"),
-    ("different_reference_path", "frame paths"),
+    ("different_reference_path", "frame paths|declared streams"),
 ])
 def test_validator_rejects_inconsistent_rgb_timing_arrays(hardware, defect, reason):
     record, _, root = hardware("gello")
@@ -1295,3 +1295,36 @@ def test_a_kept_trial_that_fails_to_save_is_moved_aside_not_deleted(hardware, mo
     assert not list(root.glob("*/episodes/*"))
     kept, = root.glob("*/failed_saves/episode_000000-*")
     assert (kept / "trajectory.h5").is_file() and (kept / "metadata.json").is_file()
+
+
+
+@pytest.mark.parametrize("defect, reason", [
+    ("rgb_pixels_in_hdf5", "declared streams"),
+    ("unregistered_video", "video files"),
+    ("action_after_next_step", "submission timing"),
+    ("shuffled_velocity_labels", "joint order"),
+    ("missing_field", "missing or malformed"),
+])
+def test_validator_rejects_data_the_spec_forbids(hardware, defect, reason):
+    record, _, root = hardware("gello")
+    record(["n", "Collector", "n", "Task", "Instructions", "success", "yes"])
+    folder, = root.glob("*/episodes/*")
+    meta_path = folder / "metadata.json"
+    metadata = json.loads(meta_path.read_text())
+    with h5py.File(folder / "trajectory.h5", "r+") as trajectory:
+        if defect == "rgb_pixels_in_hdf5":
+            trajectory["cameras/external_1/rgb/pixels"] = np.zeros((2, 48, 64, 3), np.uint8)
+        elif defect == "action_after_next_step":
+            times = trajectory["action/arm/joint_position/timestamp_ns"]
+            steps = trajectory["steps/timestamp_ns"][:]
+            times[0] = steps[1] + 1  # Still increasing, but submitted during the next step.
+            trajectory["annotation/arm/control_source/timestamp_ns"][0] = steps[1] + 1
+    if defect == "unregistered_video":
+        shutil.copy(folder / "videos/external_1.mp4", folder / "videos/wrist.mp4")
+    elif defect == "shuffled_velocity_labels":
+        metadata["signals"]["observation/arm/joint_velocity"]["labels"].reverse()
+    elif defect == "missing_field":
+        del metadata["cameras"]["external_1"]["modalities"]["rgb"]["timestamp_source_path"]
+    meta_path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match=reason):
+        validate_episode(folder)
