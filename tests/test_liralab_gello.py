@@ -415,3 +415,12 @@ def test_dual_record_and_resume_with_simulated_hardware(monkeypatch, tmp_path):
     assert robot.sent_count >= 2
     assert not robot.is_connected and not leader.is_connected
     assert len(list(cfg.dataset.root.glob("videos/**/*.mp4"))) >= 2
+
+
+@pytest.mark.parametrize("module", [uf_lerobot_record, uf_robot_teleop])
+def test_unedited_gello_port_is_a_one_line_error(monkeypatch, capsys, module):
+    profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
+    monkeypatch.setattr(sys, "argv", [module.__name__, f"--config_path={profile}"])
+    monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked to enable the arm"))
+    assert module.main() == 2
+    assert "FAIL: arm: set teleop.port" in capsys.readouterr().err

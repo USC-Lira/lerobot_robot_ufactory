@@ -314,6 +314,16 @@ def recording_config(args, chosen):
     return config, features
 
 
+def check_gello_ports(config, config_path):
+    """Catch an unedited GELLO port placeholder before the camera preview is paused."""
+    teleop = config.get("teleop") or {}
+    ports = [teleop.get("port")] + [child.get("port") for child in (teleop.get("teleops") or {}).values()]
+    for port in filter(None, ports):
+        if "REPLACE" in port:
+            raise ValueError(f"Set teleop.port in {config_path} to the GELLO's /dev/serial/by-id/... path "
+                             f"(it is still {port}).")
+
+
 def record_saved(args, devices, sdk):
     """Reuse the selection, but read current robot/task/dataset settings on every launch."""
     import yaml
@@ -342,6 +352,7 @@ def record_saved(args, devices, sdk):
         if any(current[k] != checked[k] for k in ("serial", "backend", "fps")):
             raise ValueError("A selected camera profile changed. Run uf-camera-preflight again.")
     config, features = recording_config(args, chosen)
+    check_gello_ports(config, args.config_path)
     collection = None
     if args.format == "lerobot":
         check_dataset(config, features, args.resume)
@@ -487,6 +498,8 @@ def preflight(args, devices, sdk):
                     command.append(flag+"="+str(value))
             if args.calibration_python:
                 command.append("--calibration-python="+str(args.calibration_python))
+            if args.format != "episode":
+                command.append("--format="+args.format)
             print("  "+shlex.join(command))
         else:
             print("Selection is not ready for recording. Resolve the reported issue and rerun preflight.")

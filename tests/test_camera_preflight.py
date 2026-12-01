@@ -508,6 +508,14 @@ def test_enumeration_retries_transient_startup_but_reports_persistent_failure(mo
     assert len(waits) == len(calls) - 1
 
 
+def edited_lab_profile(tmp_path):
+    """The right-arm GELLO profile with its port placeholder filled in, as a user would."""
+    source = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
+    profile = tmp_path / "xarm7_216_gello.yaml"
+    profile.write_text(source.read_text().replace("REPLACE_GELLO_216", "usb-FTDI_example-if00-port0"))
+    return profile
+
+
 def test_camera_record_defaults_to_episode_with_saved_selection(workflow, monkeypatch, tmp_path):
     import numpy as np
     from lerobot_robot_ufactory.scripts._uf_lerobot.episode import CAMERA_IDS
@@ -519,7 +527,7 @@ def test_camera_record_defaults_to_episode_with_saved_selection(workflow, monkey
     assert cli.run(workflow.args(["--cameras=2"])) == 0
 
     # Use a real lab controller profile and the saved physical selection.
-    profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
+    profile = edited_lab_profile(tmp_path)
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
     root = tmp_path / "shared"
     root.mkdir()
@@ -547,7 +555,7 @@ def test_camera_record_defaults_to_episode_with_saved_selection(workflow, monkey
 
 
 def test_record_checks_the_collection_folder_before_pausing_preview(workflow, monkeypatch, tmp_path):
-    profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
+    profile = edited_lab_profile(tmp_path)
     assert workflow.cli.run(workflow.args()) == 0
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
     monkeypatch.setenv("UF_COLLECTION_ROOT", str(tmp_path / "missing"))
@@ -580,3 +588,21 @@ def test_camera_operations_are_exclusive_across_state_folders(tmp_path):
                 pytest.fail("Two camera operations ran at once")
     with cli.operation_lock(tmp_path / "bob"):
         pass  # Released when the first one finished.
+
+
+
+def test_record_reports_an_unedited_gello_port_before_pausing_preview(workflow, monkeypatch):
+    profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
+    assert workflow.cli.run(workflow.args()) == 0
+    args = workflow.cli.parse_args(["--config_path", str(profile), "--state-dir", str(workflow.state)],
+                                   record_only=True)
+    events_before = list(workflow.events)
+    with pytest.raises(ValueError, match="REPLACE_GELLO_216"):
+        workflow.cli.run(args)
+    assert workflow.events == events_before
+
+
+def test_printed_record_command_keeps_a_non_default_format(workflow, capsys):
+    assert workflow.cli.run(workflow.args()) == 0
+    line = next(line for line in capsys.readouterr().out.splitlines() if "uf-camera-record" in line)
+    assert "--format=lerobot" in line

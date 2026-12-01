@@ -31,8 +31,7 @@ CHILD = textwrap.dedent("""
         sys.exit(uf_lerobot_record.main())
     sys.argv = ["uf-robot-teleop"]
     uf_robot_teleop.get_cfg = lambda: None
-    uf_robot_teleop.validate_gello_config = lambda cfg: None
-    uf_robot_teleop.confirm_gello_start = lambda cfg: None
+    uf_robot_teleop.check_and_confirm_start = lambda cfg, check_only=False: None
     uf_robot_teleop.teleop_loop = session
     sys.exit(uf_robot_teleop.main())
 """)

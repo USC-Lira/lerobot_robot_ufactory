@@ -28,7 +28,7 @@ from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 from lerobot_robot_ufactory.utils.gello_setup import (
-    close_devices, confirm_gello_start, enable_arm, hold_arm, validate_gello_config,
+    check_and_confirm_start, close_devices, enable_arm, hold_arm,
 )
 
 
@@ -182,11 +182,13 @@ def main():
     sys.argv = [sys.argv[0]] + unknown
     register_third_party_plugins()
     cfg = get_cfg()
-    validate_gello_config(cfg)
+    if (code := check_and_confirm_start(cfg, check_only=True)) is not None:
+        return code
     if args.check_config:
         print('Configuration structure OK. Hardware availability, pairing and motion are not tested.')
         return
-    confirm_gello_start(cfg)
+    if (code := check_and_confirm_start(cfg)) is not None:
+        return code
     try:
         with stop_on_signals():
             teleop_loop(cfg)

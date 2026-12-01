@@ -99,6 +99,25 @@ def confirm_gello_start(cfg):
     )
 
 
+def check_and_confirm_start(cfg, *, check_only=False):
+    """Report a configuration problem in one line instead of a traceback.
+
+    Returns an exit code to stop with, or None to continue.
+    """
+    try:
+        validate_gello_config(cfg)
+        if check_only:
+            return None
+        confirm_gello_start(cfg)
+    except (ValueError, PermissionError, RuntimeError) as exc:
+        print(f"FAIL: {exc}", file=sys.stderr)
+        return 2
+    except (EOFError, KeyboardInterrupt):
+        print("Cancelled before enabling the arm.", file=sys.stderr)
+        return 130
+    return None
+
+
 def close_devices(*devices):
     """Attempt every cleanup and return any device shutdown errors."""
     import logging

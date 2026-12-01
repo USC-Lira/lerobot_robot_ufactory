@@ -26,7 +26,7 @@ from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
 from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
 from lerobot_robot_ufactory.utils.gello_setup import (
-    close_devices, confirm_gello_start, enable_arm, hold_arm, validate_gello_config,
+    check_and_confirm_start, close_devices, enable_arm, hold_arm,
 )
 
 
@@ -460,7 +460,8 @@ def _run_record_command():
     sys.argv = [sys.argv[0]] + unknown
     register_third_party_plugins()
     cfg = get_cfg()
-    validate_gello_config(cfg)
+    if (code := check_and_confirm_start(cfg, check_only=True)) is not None:
+        return code
     if cfg.dataset.root is not None:
         cfg.dataset.root = Path(cfg.dataset.root).expanduser()
     if args.check_config:
@@ -471,7 +472,8 @@ def _run_record_command():
     cfg.play_sounds = False
     if args.streaming_encoding and not cfg.dataset.streaming_encoding:
         cfg.dataset.streaming_encoding = True
-    confirm_gello_start(cfg)
+    if (code := check_and_confirm_start(cfg)) is not None:
+        return code
     collection = (json.loads(args.collection_context.read_text(encoding="utf-8"))
                   if args.collection_context else None)
     try:
