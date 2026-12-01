@@ -503,6 +503,27 @@ def require(condition, reason):
         raise ValueError(f"Episode validation failed: {reason}")
 
 
+# Units fixed by the shared format, whatever the robot.
+SHARED_UNITS = {"ee_pose": POSE_UNITS, "gripper_position": "normalized_closedness"}
+# Units this xArm7 setup always writes.
+XARM_UNITS = {"joint_position": "rad", "joint_velocity": "rad/s"}
+
+
+def require_signal_convention(key, desc, setup_id):
+    """Check that a stream's labels and units agree with what its name promises."""
+    if key.startswith("annotation/"):
+        return
+    name = key.rsplit("/", 1)[-1]
+    labels = desc.get("labels")
+    require(isinstance(labels, list) and desc.get("sample_shape") == [len(labels)], f"{key} labels")
+    expected = SHARED_UNITS.get(name) or (XARM_UNITS.get(name) if setup_id == SETUP_ID else None)
+    require(expected is None or desc.get("units") == expected, f"{key} units")
+    if name == "ee_pose":
+        require(labels == POSE_LABELS and desc.get("rotation") == "quaternion_xyzw", f"{key} pose convention")
+    if name == "gripper_position":
+        require(desc.get("open_value") == 0.0 and desc.get("closed_value") == 1.0, f"{key} closedness convention")
+
+
 def validate_episode(folder, session=None):
     metadata = json.loads((folder / "metadata.json").read_text(encoding="utf-8"))
     n, duration = metadata["num_timesteps"], metadata["duration_ns"]
@@ -569,6 +590,7 @@ def validate_episode(folder, session=None):
                 and 0 <= steps[0] <= steps[-1] <= duration, "control step timing")
         for key, desc in metadata["signals"].items():
             require(desc["hdf5_group"] == "/" + key, f"{key} signal path")
+            require_signal_convention(key, desc, metadata["setup_id"])
             group = trajectory[desc["hdf5_group"]]
             values, times, valid = (group[field][:] for field in ("value", "timestamp_ns", "valid"))
             require(values.shape == (n, *desc["sample_shape"]) and values.dtype == np.dtype(desc["dtype"])
@@ -668,4 +690,8 @@ def validate_episode(folder, session=None):
         if transform["type"] == "static":
             require(valid_transform(transform["T_parent_child"]), "static transform")
         else:
-            require(transform["pose_stream"] in metadata["signals"], "dynamic transform pose stream")
+            stream = metadata["signals"].get(transform["pose_stream"])
+            require(stream is not None and transform["pose_stream"].endswith("/ee_pose")
+                    and stream.get("reference_frame") == transform["parent_frame"]
+                    and stream.get("body_frame") == transform["child_frame"],
+                    "dynamic transform pose stream")

@@ -1002,3 +1002,32 @@ def test_validator_rejects_inconsistent_rgb_timing_arrays(hardware, defect, reas
     meta_path.write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match=reason):
         validate_episode(folder)
+
+
+@pytest.mark.parametrize("defect, reason", [
+    ("joint_action_in_degrees", "action/arm/joint_position units"),
+    ("pose_stream_points_at_gripper", "dynamic transform pose stream"),
+    ("gripper_open_value_flipped", "closedness convention"),
+    ("label_count_mismatch", "labels"),
+])
+def test_validator_rejects_wrong_physical_meaning(hardware, defect, reason):
+    record, _, root = hardware("gello")
+    record(["n", "Collector", "n", "Task", "Instructions", "success", "yes"])
+    folder, = root.glob("*/episodes/*")
+    meta_path = folder / "metadata.json"
+    metadata = json.loads(meta_path.read_text())
+    signals = metadata["signals"]
+    if defect == "joint_action_in_degrees":
+        # Consistent between control and signal, but the stored values are radians.
+        signals["action/arm/joint_position"]["units"] = "deg"
+        next(c for c in metadata["control"] if c["component_id"] == "arm")["units"] = "deg"
+    elif defect == "pose_stream_points_at_gripper":
+        dynamic = next(t for t in metadata["transforms"] if t["type"] == "dynamic")
+        dynamic["pose_stream"] = "observation/gripper/gripper_position"
+    elif defect == "gripper_open_value_flipped":
+        signals["observation/gripper/gripper_position"]["open_value"] = 1.0
+    else:
+        signals["observation/arm/joint_velocity"]["labels"] = ["joint1"]
+    meta_path.write_text(json.dumps(metadata))
+    with pytest.raises(ValueError, match=reason):
+        validate_episode(folder)
