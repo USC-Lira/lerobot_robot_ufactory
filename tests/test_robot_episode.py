@@ -1031,3 +1031,15 @@ def test_validator_rejects_wrong_physical_meaning(hardware, defect, reason):
     meta_path.write_text(json.dumps(metadata))
     with pytest.raises(ValueError, match=reason):
         validate_episode(folder)
+
+
+def test_ctrl_c_while_closing_video_waits_for_encoder(tmp_path):
+    spec = {"id": "external_1", "fps": 30, "intrinsics": {"image_size": [64, 48]}}
+    video = episode_rgb.RGBVideo(tmp_path / "external_1.mp4", spec)
+    video.thread = Mock(is_alive=Mock(side_effect=[True, True, False]),
+                        join=Mock(side_effect=[KeyboardInterrupt, None]))
+    with pytest.raises(KeyboardInterrupt):
+        video.__exit__(None, None, None)
+    # The interrupted join is retried before the folder can be cleaned up.
+    assert video.thread.join.call_count == 2
+    assert video.stop.is_set()

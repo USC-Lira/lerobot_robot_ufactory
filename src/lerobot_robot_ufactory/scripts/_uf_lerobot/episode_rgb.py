@@ -33,7 +33,16 @@ class RGBVideo:
 
     def __exit__(self, *_):
         self.stop.set()
-        self.thread.join()
+        # The encoder writes into the episode's temporary folder, which is
+        # deleted right after this. A Ctrl+C must not cut the wait short.
+        interrupted = None
+        while self.thread.is_alive():
+            try:
+                self.thread.join()
+            except KeyboardInterrupt as exc:
+                interrupted = exc
+        if interrupted is not None:
+            raise interrupted
 
     def add(self, image, relative_ns, number, uses_capture_time):
         if self.last_number is not None:
