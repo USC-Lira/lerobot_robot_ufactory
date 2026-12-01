@@ -1101,3 +1101,43 @@ def test_disconnect_releases_the_arm_lock(monkeypatch):
     with pytest.raises(ConnectionError):
         robot.connect()  # The controller is unreachable; cleanup must free the lock.
     os.close(uf_robot.acquire_arm_lock("192.168.1.216"))
+
+
+def test_gripper_fault_mid_episode_is_kept_as_failed_trial(hardware):
+    record, arm, root = hardware("gello")
+    # SDK 1.18.4 returns a bare error code (not a pair) when the gripper reports a fault.
+    arm.get_gripper_position.side_effect = chain(repeat((0, 600), 4), repeat(APIState.END_EFFECTOR_HAS_FAULT))
+    with pytest.raises(ConnectionError, match="gripper feedback unavailable"):
+        record(["n", "Collector", "n", "Task", "Instructions", "", "yes"])
+    folder, = root.glob("*/episodes/*")
+    assert json.loads((folder / "metadata.json").read_text())["outcome"] == "fail"
+    arm.set_state.assert_any_call(4)
+
+
+def test_failed_first_gripper_read_does_not_close_the_gripper(monkeypatch):
+    from lerobot_robot_ufactory.robots.uf_robot import uf_robot
+    from lerobot_robot_ufactory.robots.uf_robot.uf_robot_config import UFRobotConfig
+    from lerobot_robot_ufactory.teleoperators.space_mouse.space_mouse_config import SpaceMouseTeleopConfig
+
+    monkeypatch.setattr(uf_robot.time, "sleep", lambda s: None)
+    robot = UFRobot(UFRobotConfig(robot_dof=7, control_space="cartesian", gripper_type=1,
+                                  start_joints=None, max_linear_velocity=50))
+    arm = Mock(error_code=0, mode=7, connected=True)
+    arm.get_err_warn_code.return_value = (0, [0, 0])
+    arm.get_gripper_position.return_value = (3, None)  # Transient read failure.
+    arm.getset_tgpio_modbus_data.return_value = (0, [])
+    robot.real_arm, robot._is_connected = arm, True
+    monkeypatch.setattr(robot, "start", lambda: None)
+    robot.configure()
+    robot._rt_report_normal = True
+    robot.rt_receive_ns = time.monotonic_ns()
+    robot.rt_actual_tcp_pose = [300.0, 0.0, 400.0, 0.0, 0.0, 1.0]
+    robot.rt_actual_tcp_speed = [0.0] * 6
+    observation = robot.get_observation()
+    assert observation["gripper.pos"] == 0.0  # Just opened by configure().
+    teleop = SpaceMouseTeleop(SpaceMouseTeleopConfig(use_gripper=True))
+    teleop._is_connected = True
+    teleop.set_teleop_enabled(True, observation)
+    robot.send_action(teleop.get_action())
+    packet = arm.getset_tgpio_modbus_data.call_args.args[0]
+    assert struct.unpack(">i", bytes(packet[7:11]))[0] == 800  # Stays open (800 = open, 0 = closed).

@@ -346,8 +346,7 @@ class UFRobot(Robot, Thread):
                     call(self.real_arm.robotiq_reset)
                     call(self.real_arm.robotiq_set_activate, wait=True)
                     call(self.real_arm.robotiq_set_position, self._gripper_param.open_pos, wait=True)
-                self._gripper_param.grippos = self._gripper_param.open_pos
-                self._gripper_param.gripper_norm = self._gripper_param.open_pos
+                self._gripper_param.gripper_norm = 0.0  # Normalized closedness: just opened.
             finally:
                 self.real_arm._arm._baud_checkset = False
             _, err_warn = call(self.real_arm.get_err_warn_code)
@@ -435,7 +434,9 @@ class UFRobot(Robot, Thread):
         
         if self._gripper_type > GripperType.NoGripper:
             if self._gripper_type == GripperType.xArmGripper:
-                code, grippos = self.real_arm.get_gripper_position()
+                result = self.real_arm.get_gripper_position()
+                # The SDK returns a bare error code, not (code, position), on a gripper fault.
+                code, grippos = result if isinstance(result, (tuple, list)) else (result, None)
                 if capture:
                     received = time.monotonic_ns()
                     if code or grippos is None or not np.isfinite(grippos):
