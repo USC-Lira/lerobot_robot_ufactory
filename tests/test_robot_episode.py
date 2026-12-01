@@ -1378,3 +1378,26 @@ def test_recording_refuses_a_busy_gello_before_creating_a_session(hardware):
         with pytest.raises(ConnectionError, match="GELLO .* already in use"):
             run(["n", "Collector", "n", "Task", "Instructions"])
     assert not list(root.glob("liralab_xarm7_right__*"))  # No empty session folder was left behind.
+
+
+def test_a_kept_trial_stays_on_disk_when_it_cannot_be_moved_aside(hardware, monkeypatch):
+    from lerobot_robot_ufactory.scripts._uf_lerobot import episode as episode_module
+
+    run, _, root = hardware("gello")
+
+    def disk_full(folder, session=None):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(episode_module, "validate_episode", disk_full)
+    real_mkdir = Path.mkdir
+
+    def mkdir(path, *args, **kwargs):
+        if path.name == "failed_saves":
+            raise OSError(28, "No space left on device")
+        return real_mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    with pytest.raises(OSError, match="No space"):
+        run(["n", "Collector", "n", "Task", "Instructions", "success", "yes"])
+    left, = root.glob("*/episodes/episode_000000.tmp")
+    assert (left / "trajectory.h5").is_file()

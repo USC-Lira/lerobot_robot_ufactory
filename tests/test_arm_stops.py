@@ -152,3 +152,37 @@ def test_lerobot_format_stops_the_arm_before_finalizing_the_dataset(monkeypatch,
         with pytest.raises(ConnectionError):
             uf_lerobot_record.record(cfg)
     assert order[:2] == ["robot.disconnect", "dataset.finalize"]
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_lerobot_trial_saved_with_right_arrow_survives_a_failed_stop(monkeypatch, tmp_path, stop_fails):
+    cfg = config(monkeypatch, "xarm7_216_gello.yaml", uf_lerobot_record)
+    cfg.display_data = False
+    cfg.dataset.root = tmp_path / "ds"
+    cfg.dataset.num_episodes = 1
+    robot = Mock(cameras={}, action_features={"J1.pos": float}, observation_features={"J1.pos": float})
+    robot.name = "uf_robot"
+    if stop_fails:
+        robot.hold.side_effect = ConnectionError("xArm stop controller failed (SDK code 3).")
+    dataset = MagicMock(root=tmp_path, num_episodes=0)
+    dataset.has_pending_frames.return_value = True
+    monkeypatch.setattr(uf_lerobot_record, "make_robot_from_config", lambda c: robot)
+    monkeypatch.setattr(uf_lerobot_record, "make_teleoperator_from_config", lambda c: Mock())
+    monkeypatch.setattr(uf_lerobot_record, "LeRobotDataset",
+                        SimpleNamespace(create=lambda *a, **k: dataset, resume=lambda *a, **k: dataset))
+
+    def keyboard(kb_state, **kwargs):
+        kb_state.set_event("recorded", True)
+        return Mock(), kb_state
+
+    def loop(**kwargs):
+        kwargs["events"]["exit_early"] = True  # The operator pressed -> : save this trial.
+
+    monkeypatch.setattr(uf_lerobot_record, "register_keyboard_controls", keyboard)
+    monkeypatch.setattr(uf_lerobot_record, "record_loop", loop)
+    if stop_fails:
+        with pytest.raises(ConnectionError):
+            uf_lerobot_record.record(cfg)
+    else:
+        uf_lerobot_record.record(cfg)
+    assert dataset.save_episode.call_count == 1, "the trial the operator saved was dropped"

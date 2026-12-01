@@ -96,6 +96,7 @@ def record(
     resources = ExitStack()
     devices_closed = False
     shutdown_errors = []
+    stop_failed = False
 
     def close_once():
         nonlocal devices_closed
@@ -278,7 +279,13 @@ def record(
                     )
                     if collection is None:
                         record_loop(**loop_args, dataset=dataset, single_task=cfg.dataset.single_task)
-                        hold_arm(robot)
+                        try:
+                            hold_arm(robot)
+                        except OSError as exc:
+                            # Save or discard the trial as the operator chose, then report this.
+                            stop_failed = True
+                            shutdown_errors.append(exc)
+                            close_once()
                     else:
                         acquisition_error = None
                         with Episode(session_dir, session, number, robot, teleop, cfg.dataset.fps) as episode:
@@ -364,6 +371,8 @@ def record(
                     if is_uf_teleop:
                         teleop.set_teleop_enabled(False)
                     dataset.clear_episode_buffer()
+                    if devices_closed:
+                        break  # The arm did not confirm its stop; the error is raised below.
                     kb_state.set_event('recorded', False)
                     if listener:
                         print('⌨   [ESC] Exit  [Space] Start Re-record')
@@ -382,6 +391,8 @@ def record(
                         recorded_episodes += 1
                     else:
                         print('Episode stopped before the first control step. Nothing was saved.')
+                    if devices_closed:
+                        break  # The arm did not confirm its stop; the error is raised below.
                     kb_state.set_event('exit_early', False)
                     kb_state.set_event('recorded', False)
                     if listener:
@@ -415,7 +426,7 @@ def record(
                 dataset.push_to_hub(tags=cfg.dataset.tags, private=cfg.dataset.private)
             else:
                 logging.warning('No episodes saved — skipping push to hub')
-        if collection is not None and shutdown_errors:
+        if shutdown_errors and (collection is not None or stop_failed):
             raise ConnectionError(f"Device shutdown failed: {shutdown_errors[0]}") from shutdown_errors[0]
     if collection is not None:
         print(f"Saved {recorded_episodes} trial(s) in {session_dir / 'episodes'}")

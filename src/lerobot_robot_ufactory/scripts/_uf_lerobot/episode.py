@@ -396,6 +396,7 @@ class Episode:
         self.command_failures = []
         self.acquisition_error = None
         self.origin_ns = None
+        self.keep_temporary = False  # Set when a kept trial could not be saved or moved aside.
 
     def __enter__(self):
         if self.final.exists():
@@ -409,7 +410,7 @@ class Episode:
         return self
 
     def __exit__(self, *exception):
-        if self.temporary.exists():
+        if self.temporary.exists() and not self.keep_temporary:
             shutil.rmtree(self.temporary)
 
     def add_step(self, step_ns, observations, actions, indices, *, interrupted=False):
@@ -457,7 +458,10 @@ class Episode:
             target.parent.mkdir(exist_ok=True)
             self.temporary.rename(target)
         except OSError:
-            logging.exception("Could not move the unsaved trial out of %s", self.temporary)
+            # For example a full disk. Leave the files where they are rather than delete them.
+            self.keep_temporary = True
+            logging.exception("Saving %s failed. Its recorded files were left in %s",
+                              self.final.name, self.temporary)
             return
         logging.error("Saving %s failed. Its recorded files were kept in %s", self.final.name, target)
 
