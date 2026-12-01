@@ -25,6 +25,11 @@ def gello_pairs(cfg):
 
 def validate_gello_config(cfg, *, check_ports=False):
     """Validate mappings; check_ports only inspects paths/permissions, never opens them."""
+    if getattr(cfg.teleop, "type", None) == "uf::spacemouse_teleop":
+        if cfg.robot.type != "uf::robot" or cfg.robot.control_space != "cartesian":
+            raise ValueError("SpaceMouse requires a single uf::robot in Cartesian control space.")
+        if bool(cfg.robot.gripper_type) != bool(cfg.teleop.use_gripper):
+            raise ValueError("SpaceMouse use_gripper must match robot.gripper_type.")
     pairs = gello_pairs(cfg)
     ports, addresses = set(), set()
     for name, robot, teleop in pairs:
@@ -72,6 +77,14 @@ def validate_gello_config(cfg, *, check_ports=False):
 
 def confirm_gello_start(cfg):
     pairs = validate_gello_config(cfg, check_ports=True)
+    if getattr(cfg.teleop, "type", None) == "uf::spacemouse_teleop":
+        if not sys.stdin.isatty():
+            raise RuntimeError("Start SpaceMouse control from an interactive terminal with an onsite operator.")
+        input(
+            f"SpaceMouse -> xArm {cfg.robot.robot_ip}. Clear the workspace and release the controller. "
+            "Enter enables the arm and initializes/opens its gripper; Ctrl+C cancels: "
+        )
+        return
     if not pairs:
         return
     for name, robot, teleop in pairs:
@@ -87,12 +100,15 @@ def confirm_gello_start(cfg):
 
 
 def close_devices(*devices):
-    """Attempt every cleanup even if another device fails to disconnect."""
+    """Attempt every cleanup and return any device shutdown errors."""
     import logging
 
+    errors = []
     for device in devices:
         if device is not None:
             try:
                 device.disconnect()
-            except Exception:
+            except Exception as exc:
+                errors.append(exc)
                 logging.warning("Failed to close %s", type(device).__name__, exc_info=True)
+    return errors

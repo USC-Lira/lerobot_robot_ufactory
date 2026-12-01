@@ -25,6 +25,7 @@ from lerobot.utils.utils import (
 from lerobot_robot_ufactory.configs import parser
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
+from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 from lerobot_robot_ufactory.utils.gello_setup import (
     close_devices, confirm_gello_start, validate_gello_config,
 )
@@ -152,6 +153,8 @@ def teleop_loop(cfg: TeleopConfig):
             # Get robot observation
             obs = robot.get_observation()
 
+            if isinstance(teleop, SpaceMouseTeleop):
+                teleop.send_feedback(obs)
             act = teleop.get_action()
             act_processed_teleop = teleop_action_processor((act, obs))
 

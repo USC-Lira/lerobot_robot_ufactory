@@ -1,78 +1,53 @@
 #!/usr/bin/env python
 
+import socket
 import time
-import numpy as np
+from pathlib import Path
+from threading import Event, Thread
 from typing import Any
-from threading import Thread, Event
-from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
-from collections import defaultdict
 
-from lerobot.teleoperators import Teleoperator
+import cv2
+import numpy as np
+from lerobot.utils.errors import DeviceAlreadyConnectedError, DeviceNotConnectedError
+
+from ..base_teleop import UFBaseTeleop
 from .space_mouse_config import SpaceMouseTeleopConfig
 
-class SpaceMouseTeleop(Teleoperator, Thread):
-    
+
+POSE_KEYS = ("pose.x", "pose.y", "pose.z", "pose.rx", "pose.ry", "pose.rz")
+
+
+class SpaceMouseTeleop(UFBaseTeleop):
     config_class = SpaceMouseTeleopConfig
     name = "Space Mouse Teleop For xArm"
 
     def __init__(self, config: SpaceMouseTeleopConfig):
-        
         super().__init__(config)
-        Thread.__init__(self) # Do NOT REMOVE!
+        self.deadzone = np.broadcast_to(np.asarray(config.deadzone, dtype=float), (6,))
+        self.motion_event = None
+        self.button_state = {0: False, 1: False}
         self.stop_event = Event()
-        self.config = config
-        self.max_value = config.max_value
-        self.frequency = config.frequency
-        self.max_pos_speed = config.max_pos_speed
-        deadzone = config.deadzone
+        self._reader = None
         self._is_connected = False
-        self._is_calibrated = False
-        self.dtype = np.float32 # CHECK! make it configurable ???
-
-        if np.issubdtype(type(deadzone), np.number):
-            self.deadzone = np.full(6, fill_value=deadzone, dtype=self.dtype)
-        else:
-            self.deadzone = np.array(deadzone, dtype=self.dtype)
-        assert (self.deadzone >= 0).all()
-
-        from spnav import SpnavMotionEvent
-        self.motion_event = SpnavMotionEvent([0,0,0], [0,0,0], 0)
-        self.button_state = defaultdict(lambda: False)
-        self.tx_zup_spnav = np.array([
-            [0,0,-1],
-            [1,0,0],
-            [0,1,0]
-        ], dtype=np.float32)
+        self._error = None
+        self._enabled = False
+        self._feedback = None
+        self._gripper_target = 0.0
+        self._last_motion_time = 0.0
+        self._last_action_time = 0.0
+        # Preserve the existing spnav -> robot-base axis mapping.
+        self.tx_zup_spnav = np.array([[0, 0, -1], [1, 0, 0], [0, 1, 0]], dtype=float)
 
     @property
     def action_features(self) -> dict:
+        features = dict.fromkeys(POSE_KEYS, float)
         if self.config.use_gripper:
-            return {
-                "dtype": "float32",
-                "shape": (4,),
-                "names": {"pose.dx": 0, "pose.dy": 1, "pose.dz": 2, "gripper.pos": 3},
-            }
-        else:
-            return {
-                "dtype": "float32",
-                "shape": (3,),
-                "names": {"pose.dx": 0, "pose.dy": 1, "pose.dz": 2},
-            }
+            features["gripper.pos"] = float
+        return features
 
     @property
     def feedback_features(self) -> dict:
-        if self.config.use_gripper:
-            return {
-                "dtype": "float32",
-                "shape": (4,),
-                "names": {"pose.dx": 0, "pose.dy": 1, "pose.dz": 2, "gripper.pos": 3},
-            }
-        else:
-            return {
-                "dtype": "float32",
-                "shape": (3,),
-                "names": {"pose.dx": 0, "pose.dy": 1, "pose.dz": 2},
-            }
+        return self.action_features
 
     @property
     def is_connected(self) -> bool:
@@ -80,110 +55,133 @@ class SpaceMouseTeleop(Teleoperator, Thread):
 
     @property
     def is_calibrated(self) -> bool:
-        return self._is_calibrated
+        return True
 
     def calibrate(self) -> None:
-        # CHECK!!
         pass
 
     def configure(self) -> None:
         pass
 
     def connect(self, calibrate: bool = False) -> None:
-        self.start()
+        if self._is_connected:
+            raise DeviceAlreadyConnectedError(f"{self} is already connected.")
+        # spnav's socket remains open when USB is unplugged; watch the actual device too.
+        devices = [p.resolve() for p in Path("/sys/class/hidraw").glob("*/device")
+                   if "3dconnexion" in (p / "uevent").read_text().lower()]
+        if len(devices) != 1:
+            raise ConnectionError("Connect exactly one 3Dconnexion SpaceMouse to this workstation.")
+        import spnav
+
+        spnav.spnav_open()  # Fail synchronously, before the robot is initialized.
+        self._device_path = devices[0]
+        self._socket = socket.fromfd(spnav.spnav_fd(), socket.AF_UNIX, socket.SOCK_STREAM)
+        self.stop_event.clear()
+        self._error = None
+        self.motion_event = None
+        self.button_state = {0: False, 1: False}
+        self._enabled = False
+        self._is_connected = True
+        self._reader = Thread(target=self.run, daemon=True)
+        self._reader.start()
+        super().connect(calibrate)
 
     def disconnect(self):
-        if not self._is_connected:
-            raise DeviceNotConnectedError(f"{self} is not connected.")
-
+        self._enabled = False
         self.stop_event.set()
+        if self._reader is not None:
+            self._reader.join(timeout=2)
         self._is_connected = False
-        self.join()
-
-    def get_motion_state(self):
-        me = self.motion_event
-        state = np.array(me.translation + me.rotation, 
-            dtype=self.dtype) / self.max_value
-        is_dead = (-self.deadzone < state) & (state < self.deadzone)
-        state[is_dead] = 0
-        return state
-    
-    def get_motion_state_transformed(self):
-        """
-        Return in right-handed coordinate
-        z
-        *------>y right
-        |   _
-        |  (O) space mouse
-        v
-        x
-        back
-
-        """
-        state = self.get_motion_state()
-        tf_state = np.zeros_like(state)
-        tf_state[:3] = self.tx_zup_spnav @ state[:3]
-        tf_state[3:] = self.tx_zup_spnav @ state[3:]
-        return tf_state
-
-    def is_button_pressed(self, button_id):
-        return self.button_state[button_id]
+        super().disconnect()
 
     def run(self):
-        from spnav import spnav_open, spnav_poll_event, spnav_close, SpnavMotionEvent, SpnavButtonEvent
-        spnav_open()
-        self._is_connected = True
+        import spnav
+
         try:
             while not self.stop_event.is_set():
-                event = spnav_poll_event()
-                if isinstance(event, SpnavMotionEvent):
+                if not self._device_path.exists():
+                    raise ConnectionError("SpaceMouse USB disconnected; restart after reconnecting it.")
+                try:
+                    if self._socket.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"":
+                        raise ConnectionError("spacenavd disconnected.")
+                except BlockingIOError:
+                    pass
+                event = spnav.spnav_poll_event()
+                if isinstance(event, spnav.SpnavMotionEvent):
                     self.motion_event = event
-                elif isinstance(event, SpnavButtonEvent):
-                    self.button_state[event.bnum] = event.press
+                    self._last_motion_time = time.monotonic()
+                elif isinstance(event, spnav.SpnavButtonEvent):
+                    self.button_state[event.bnum] = bool(event.press)
                 else:
-                    time.sleep(1/200)
+                    self.stop_event.wait(0.005)
+        except Exception as exc:
+            self._error = exc
         finally:
             self._is_connected = False
-            spnav_close()
+            self.motion_event = None
+            self.button_state = {0: False, 1: False}
+            self._socket.close()
+            spnav.spnav_close()
 
-    # delta action
-    def get_action(self) -> dict[str, Any]:
-        if not self.is_connected:
-            raise DeviceNotConnectedError(
-                "SpaceMouseTeleop is not connected. You need to run `connect()` before `get_action()`."
-            )
+    def get_motion_state(self):
+        event = self.motion_event
+        if event is None or time.monotonic() - self._last_motion_time > self.config.input_timeout_s:
+            return np.zeros(6)
+        state = np.clip(np.array(event.translation + event.rotation) / self.config.max_value, -1, 1)
+        state[np.abs(state) <= self.deadzone] = 0
+        return state
 
-        # self._drain_pressed_keys()
-        sm_state = self.get_motion_state_transformed()
+    def get_motion_state_transformed(self):
+        state = self.get_motion_state()
+        return np.concatenate((self.tx_zup_spnav @ state[:3], self.tx_zup_spnav @ state[3:]))
 
-        dpos = sm_state[:3] * self.max_pos_speed / self.frequency
-            
-        # Currently No rotation operation 
-        # drot_xyz = sm_state[3:] * (max_rot_speed / frequency)
-        
-        # if not self.is_button_pressed(0):
-        #     # translation mode
-        #     drot_xyz[:] = 0
-        # else:
-        #     dpos[:] = 0
-        # if not self.is_button_pressed(1):
-        
-        # X-Y 2D translation mode, no gripper control. Modify the code if you need more DOF control
-        dpos[2] = 0    
+    def is_button_pressed(self, button_id):
+        return self.button_state.get(button_id, False)
 
-        gripper_action = 1.0
-
-        # output is delta change of the robot pose
-        action_dict = {
-            "pose.dx": dpos[0],
-            "pose.dy": dpos[1],
-            "pose.dz": dpos[2],
-        }
-
-        if self.config.use_gripper:
-            action_dict.update({"gripper.pos": gripper_action})
-
-        return action_dict
+    def set_teleop_enabled(self, enabled: bool, obs=None):
+        if enabled:
+            if obs is None:
+                raise ValueError("SpaceMouse start requires the current robot observation.")
+            self.send_feedback(obs)
+            if self.config.use_gripper:
+                self._gripper_target = float(obs["gripper.pos"])
+        self._enabled = enabled
+        self._last_action_time = time.monotonic()
+        self.motion_event = None
+        self.button_state = {0: False, 1: False}
 
     def send_feedback(self, feedback: dict[str, float]) -> None:
-        raise NotImplementedError
+        self._feedback = {key: float(feedback[key]) for key in self.action_features}
+        if not all(np.isfinite(value) for value in self._feedback.values()):
+            raise ValueError("SpaceMouse requires finite Cartesian robot feedback.")
+
+    def get_action(self) -> dict[str, Any]:
+        if not self.is_connected:
+            raise DeviceNotConnectedError(f"SpaceMouse disconnected: {self._error or 'not connected'}") from self._error
+        if self._feedback is None:
+            raise RuntimeError("Provide Cartesian feedback before requesting a SpaceMouse action.")
+        action = self._feedback.copy()
+        now = time.monotonic()
+        dt = min(max(now - self._last_action_time, 0), 0.1)
+        self._last_action_time = now
+        if not self._enabled:
+            return action
+        state = self.get_motion_state_transformed()
+        # Bound vector speed, including diagonal motions; never accumulate an unreachable target.
+        translation = state[:3] / max(1.0, np.linalg.norm(state[:3]))
+        rotation = state[3:] / max(1.0, np.linalg.norm(state[3:]))
+        for key, delta in zip(POSE_KEYS[:3], translation * self.config.max_pos_speed * dt):
+            action[key] += float(delta)
+        if np.any(rotation):
+            current = cv2.Rodrigues(np.array([action[key] for key in POSE_KEYS[3:]]))[0]
+            increment = cv2.Rodrigues(rotation * np.deg2rad(self.config.max_rot_speed) * dt)[0]
+            # Left multiplication applies rotation about the fixed robot-base axes.
+            target = cv2.Rodrigues(increment @ current)[0].ravel()
+            action.update(zip(POSE_KEYS[3:], map(float, target)))
+        if self.config.use_gripper:
+            direction = int(self.is_button_pressed(1)) - int(self.is_button_pressed(0))
+            self._gripper_target = float(np.clip(
+                self._gripper_target + direction * self.config.gripper_speed * dt, 0, 1
+            ))
+            action["gripper.pos"] = self._gripper_target
+        return action

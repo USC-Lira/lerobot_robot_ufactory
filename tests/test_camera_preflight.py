@@ -286,7 +286,7 @@ def workflow(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "record", recorder)
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False))
     ctx.args = lambda extra=(), record=False: cli.parse_args(
-        ["--config_path", str(source), "--state-dir", str(ctx.state),
+        ["--config_path", str(source), "--state-dir", str(ctx.state), "--format=lerobot",
          *([] if record else ["--cameras", "2,3"]), *extra], record_only=record)
     ctx.report = lambda: json.loads(Path(
         json.loads((ctx.state / "selection.json").read_text())["preflight_report"]).read_text())
@@ -462,7 +462,8 @@ def test_combined_legacy_option_still_closes_cameras_before_recording(workflow):
 
 
 @pytest.mark.parametrize('signum', [2, 15])
-def test_record_cancellation_does_not_send_duplicate_terminal_interrupt(monkeypatch, signum):
+@pytest.mark.parametrize('child_code', [130, 2])
+def test_record_cancellation_forwards_signals_and_preserves_child_failure(monkeypatch, signum, child_code):
     import signal
     from pathlib import Path
     from lerobot_robot_ufactory.scripts import uf_camera_preflight as cli
@@ -470,13 +471,17 @@ def test_record_cancellation_does_not_send_duplicate_terminal_interrupt(monkeypa
     class Process:
         def wait(self, **kwargs):
             signal.getsignal(signum)(signum, None)
-            return 130
+            signal.getsignal(signum)(signum, None)
+            return child_code
         def send_signal(self, value):
             sent.append(value)
     monkeypatch.setattr(cli.subprocess, 'Popen', lambda _: Process())
-    with pytest.raises(KeyboardInterrupt):
-        cli.record(Path('/fake/record.yaml'), False)
-    assert sent == ([] if signum == signal.SIGINT else [signal.SIGINT])
+    if child_code == 130:
+        with pytest.raises(KeyboardInterrupt):
+            cli.record(Path('/fake/record.yaml'), False)
+    else:
+        assert cli.record(Path('/fake/record.yaml'), False) == child_code
+    assert sent == [signal.SIGINT]
 
 
 @pytest.mark.parametrize("failures", [2, 4])
@@ -499,3 +504,39 @@ def test_enumeration_retries_transient_startup_but_reports_persistent_failure(mo
         assert cli.query_camera_devices(rs) == {"123": "D435i"}
         assert len(calls) == 3
     assert len(waits) == len(calls) - 1
+
+
+def test_camera_record_defaults_to_episode_with_saved_selection(workflow, monkeypatch, tmp_path):
+    import numpy as np
+    from lerobot_robot_ufactory.scripts._uf_lerobot.episode import CAMERA_IDS
+
+    cli = workflow.cli
+    preflight_camera = workflow.devices[1]
+    external_serial = next(iter(CAMERA_IDS))
+    preflight_camera["serial"] = external_serial
+    assert cli.run(workflow.args(["--cameras=2"])) == 0
+
+    # Use a real lab controller profile and the saved physical selection.
+    profile = Path(__file__).resolve().parents[1] / "config/liralab/xarm7_216_gello.yaml"
+    monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: True))
+    root = tmp_path / "shared"
+    monkeypatch.setenv("UF_COLLECTION_ROOT", str(root))
+    archive = {"reference_serial": external_serial, "cameras": {
+        external_serial: {"T_reference_from_camera": np.eye(4).tolist(),
+                          "factory_intrinsics": {"image_size": [1280, 720]}},
+    }}
+    monkeypatch.setattr(cli, "run_worker", lambda args, flag: ("mock", archive))
+
+    def recorder(path, resume, *, collection_context):
+        assert workflow.preview_paused and not resume and path.is_file()
+        context = json.loads(collection_context.read_text())
+        assert context["root"] == str(root)
+        assert [camera["id"] for camera in context["cameras"]] == ["external_0"]
+        workflow.events.append("record")
+        return 0
+
+    monkeypatch.setattr(cli, "record", recorder)
+    args = cli.parse_args(["--config_path", str(profile), "--state-dir", str(workflow.state)], record_only=True)
+    assert args.format == "episode"
+    assert cli.run(args) == 0
+    assert workflow.events[-2:] == ["record", "restore_preview"]

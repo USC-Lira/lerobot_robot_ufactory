@@ -130,7 +130,7 @@ def register_keyboard_controls(
     }
     if kb_state and isinstance(kb_state, KeyboardState):
         kb_state.key_dict.update(key_dict)
-        kb_state.events.update(events)
+        kb_state.events.setdefault("exit", events["exit"])
     else:
         kb_state = KeyboardState(key_dict=key_dict, events=events)
 

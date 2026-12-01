@@ -8,15 +8,20 @@ import numpy as np
 from enum import IntEnum
 from dataclasses import dataclass
 from threading import Thread, Event, Lock
+from contextlib import ExitStack
 from lerobot.robots import Robot
 from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot_robot_ufactory.devices.pika import PikaDevice
 from .uf_robot_config import UFRobotConfig
 from xarm.wrapper import XArmAPI
 from xarm.core.utils import convert
+from xarm.x3.code import APIState
 
 ## Configurations:
 INIT_SYNC_JOINT_VELOCITY_RAD = 0.2
+POSITION_MOVE_TIMEOUT_S = 30.0
+POSITION_MOVE_POLL_S = 0.05
+RT_FEEDBACK_MAX_AGE_NS = 100_000_000
 
 CARTESIAN_OBS_KEYS = [
     "pose.x", "pose.y", "pose.z", "pose.rx", "pose.ry", "pose.rz",
@@ -35,6 +40,10 @@ class GripperType(IntEnum):
     BioGripperG2 = 3
     PikaGripper = 10
     RobotiqGripper = 11
+
+
+class _ConfigurationCancelled(Exception):
+    pass
 
 
 @dataclass
@@ -84,6 +93,9 @@ class UFRobot(Robot, Thread):
         self._is_calibrated =True
 
         self.logs = {}
+        self.capture_episode_signals = False
+        self.observation_samples = {}
+        self.action_samples = {}
 
         self._cmd_cnt = 0
 
@@ -101,6 +113,8 @@ class UFRobot(Robot, Thread):
 
         self.report_stop_event = Event()
         self._rt_report_normal = False
+        self.rt_receive_ns = None
+        self._rt_observation_ns = None
         self._update_lock = Lock()
         self._use_rt_report = (self._control_space == "cartesian") # Cartesian observations must utilize rt_report
         self._cart_obs_has_vel = any('velo.' in key for key in CARTESIAN_OBS_KEYS)
@@ -181,7 +195,6 @@ class UFRobot(Robot, Thread):
         return action_ft
 
     def connect(self, calibrate: bool = True) -> None:
-        connected_resources = []
         try:
             self.real_arm = XArmAPI(self.config.robot_ip)
             time.sleep(0.2)
@@ -196,7 +209,6 @@ class UFRobot(Robot, Thread):
 
             for cam in self.cameras.values():
                 cam.connect()
-                connected_resources.append(cam)
                 self._is_connected = self._is_connected and cam.is_connected
 
             if not self._is_connected:
@@ -214,94 +226,124 @@ class UFRobot(Robot, Thread):
             self.real_arm.set_linear_spd_limit_factor(2.0)
 
             self._is_connected = True
-        except:
-            self._cleanup_on_connect_failure(connected_resources)
+        except BaseException:
+            try:
+                self.disconnect()
+            except Exception:
+                logging.warning("Cleanup after xArm connection failure did not complete cleanly.", exc_info=True)
             raise
 
-    def _cleanup_on_connect_failure(self, connected_resources):
-        if self.real_arm is not None:
-            try:
-                self.real_arm.set_state(4)
-                self.real_arm.disconnect()
-            except Exception:
-                pass
-        for res in connected_resources:
-            try:
-                res.disconnect()
-            except Exception:
-                pass
-        self._is_connected = False
+    @staticmethod
+    def _require_setup_status(result, operation):
+        status = result[0] if isinstance(result, tuple) else result
+        if isinstance(status, int) and status != APIState.NORMAL:
+            raise ConnectionError(f"xArm {operation} failed (SDK code {status}).")
 
-    def configure(self) -> None:
-        self.real_arm.motion_enable()
-        self.real_arm.clean_error()
-        self.real_arm.set_mode(0)  # set to idle mode
-        self.real_arm.set_state(0)  # set to start state
+    def configure(self, *, stop_requested=None) -> None:
+        def call(method, *args, **kwargs):
+            if stop_requested and stop_requested():
+                raise _ConfigurationCancelled
+            result = method(*args, **kwargs)
+            if stop_requested and stop_requested():
+                raise _ConfigurationCancelled
+            if stop_requested is not None or self.capture_episode_signals:
+                self._require_setup_status(result, getattr(method, "__name__", "controller setup"))
+            return result
+
+        def move(method, *args, **kwargs):
+            if stop_requested is None:
+                if self.capture_episode_signals:
+                    kwargs["timeout"] = POSITION_MOVE_TIMEOUT_S
+                return call(method, *args, wait=True, **kwargs)
+            if stop_requested():
+                raise _ConfigurationCancelled
+            result = method(*args, wait=False, **kwargs)
+            self._require_setup_status(result, "submit starting position")
+            if not self._wait_for_position_move(stop_requested):
+                raise _ConfigurationCancelled
+            return result
+
+        try:
+            self._configure_hardware(call, move)
+        except _ConfigurationCancelled:
+            return
+
+    def _configure_hardware(self, call, move) -> None:
+        call(self.real_arm.motion_enable)
+        call(self.real_arm.clean_error)
+        call(self.real_arm.set_mode, 0)  # set to idle mode
+        call(self.real_arm.set_state, 0)  # set to start state
         time.sleep(0.5)
 
-        _, err_warn = self.real_arm.get_err_warn_code()
+        _, err_warn = call(self.real_arm.get_err_warn_code)
         if err_warn[0] != 0:
             raise RuntimeError(f"Failed to set correct state to UF robot! Controller Error code: {err_warn[0]} !")
 
         if self._gripper_type > GripperType.NoGripper:
             self.real_arm._arm._baud_checkset = True
-            if self._gripper_type == GripperType.xArmGripper:
-                self.real_arm.set_gripper_enable(True)
-                self.real_arm.set_gripper_mode(0)
-                self.real_arm.set_gripper_speed(self._gripper_param.speed)
-                self.real_arm.set_gripper_position(self._gripper_param.open_pos)
-            elif self._gripper_type == GripperType.xArmGripperG2:
-                self.real_arm.set_gripper_enable(True)
-                self.real_arm.set_gripper_mode(0)
-                self.real_arm.set_gripper_g2_position(self._gripper_param.open_pos)
-            elif self._gripper_type == GripperType.BioGripperG2:
-                _, mode = self.real_arm.get_bio_gripper_control_mode()
-                if mode != 1:
-                    self.real_arm.set_bio_gripper_control_mode(1)
-                self.real_arm.set_bio_gripper_enable(True)
-                self.real_arm.open_bio_gripper()
-            elif self._gripper_type == GripperType.PikaGripper:
-                self.pika_gripper.enable()
-                time.sleep(0.5)
-                self.pika_gripper.set_gripper_distance(self._gripper_param.open_pos)
-            elif self._gripper_type == GripperType.RobotiqGripper:
-                self.real_arm.robotiq_reset()
-                self.real_arm.robotiq_set_activate(wait=True)
-                self.real_arm.robotiq_set_position(self._gripper_param.open_pos, wait=True)
-            self._gripper_param.grippos = self._gripper_param.open_pos
-            self._gripper_param.gripper_norm = self._gripper_param.open_pos
-            self.real_arm._arm._baud_checkset = False
-            _, err_warn = self.real_arm.get_err_warn_code()
+            try:
+                if self._gripper_type == GripperType.xArmGripper:
+                    call(self.real_arm.set_gripper_enable, True)
+                    call(self.real_arm.set_gripper_mode, 0)
+                    call(self.real_arm.set_gripper_speed, self._gripper_param.speed)
+                    call(self.real_arm.set_gripper_position, self._gripper_param.open_pos)
+                elif self._gripper_type == GripperType.xArmGripperG2:
+                    call(self.real_arm.set_gripper_enable, True)
+                    call(self.real_arm.set_gripper_mode, 0)
+                    call(self.real_arm.set_gripper_g2_position, self._gripper_param.open_pos)
+                elif self._gripper_type == GripperType.BioGripperG2:
+                    _, mode = call(self.real_arm.get_bio_gripper_control_mode)
+                    if mode != 1:
+                        call(self.real_arm.set_bio_gripper_control_mode, 1)
+                    call(self.real_arm.set_bio_gripper_enable, True)
+                    call(self.real_arm.open_bio_gripper)
+                elif self._gripper_type == GripperType.PikaGripper:
+                    call(self.pika_gripper.enable)
+                    time.sleep(0.5)
+                    call(self.pika_gripper.set_gripper_distance, self._gripper_param.open_pos)
+                elif self._gripper_type == GripperType.RobotiqGripper:
+                    call(self.real_arm.robotiq_reset)
+                    call(self.real_arm.robotiq_set_activate, wait=True)
+                    call(self.real_arm.robotiq_set_position, self._gripper_param.open_pos, wait=True)
+                self._gripper_param.grippos = self._gripper_param.open_pos
+                self._gripper_param.gripper_norm = self._gripper_param.open_pos
+            finally:
+                self.real_arm._arm._baud_checkset = False
+            _, err_warn = call(self.real_arm.get_err_warn_code)
             if err_warn[0] != 0:
                 raise RuntimeError(f"Failed to set correct state to Gripper! Controller Error code: {err_warn[0]} !")
         
         if self._start_joints is not None:
-            code = self.real_arm.set_servo_angle(
+            code = move(
+                self.real_arm.set_servo_angle,
                 angle=self._start_joints, speed=self._max_joint_velocity,
-                is_radian=True, wait=True,
+                is_radian=True,
             )
             if code != 0:
                 raise RuntimeError(f"Failed to reach starting joints: SDK code {code}")
         if self._start_tcp_pose is not None:
-            self.real_arm.set_position(*self._start_tcp_pose, speed=100, is_radian=True, wait=True)
-            _, self._start_joints = self.real_arm.get_servo_angle(is_radian=True)
+            move(self.real_arm.set_position, *self._start_tcp_pose, speed=100, is_radian=True)
+            _, self._start_joints = call(self.real_arm.get_servo_angle, is_radian=True)
             self._start_tcp_pose = None
 
         if self._control_space == "joint":
-            self.real_arm.set_mode(6)
+            call(self.real_arm.set_mode, 6)
         elif self._control_space == "cartesian":
-            self.real_arm.set_mode(7)
+            call(self.real_arm.set_mode, 7)
         else:
             raise ValueError(f"Please check the given control space of uf_robot! got {self._control_space}")
 
-        self.real_arm.set_state(0)
+        call(self.real_arm.set_state, 0)
 
-        _, err_warn = self.real_arm.get_err_warn_code()
+        _, err_warn = call(self.real_arm.get_err_warn_code)
         if err_warn[0] != 0:
             raise RuntimeError(f"Failed to set correct state to UF robot! Controller Error code: {err_warn[0]} !")
 
-        if self._use_rt_report and not self._rt_report_normal:
-            self.start()
+        if self._use_rt_report:
+            if self.ident is None:
+                self.start()
+            elif not self.is_alive():
+                raise ConnectionError("xArm real-time feedback stopped. Reconnect the robot before continuing.")
         time.sleep(0.2)
 
     def calibrate(self) -> None:
@@ -311,26 +353,38 @@ class UFRobot(Robot, Thread):
     def get_observation(self) -> dict[str, np.ndarray]:
         obs_dict = {}
 
-        # Read Stretch state
+        capture = self.capture_episode_signals
+        if capture:
+            self.observation_samples = {}
+
         before_read_t = time.perf_counter()
         if self._control_space == "joint":
             code, states = self.real_arm.get_joint_states(is_radian=True, num=3)
+            if capture:
+                received = time.monotonic_ns()
+                if (code or not states or states[0] is None or len(states[0]) < self._dof
+                        or not np.isfinite(states[0][:self._dof]).all()):
+                    raise ConnectionError(f"xArm joint feedback unavailable (SDK code {code}).")
+                velocity = states[1] if len(states) > 1 else None
+                self._observe_episode_joints(states[0], velocity, received)
+                if len(states) > 2 and states[2] is not None and len(states[2]) >= self._dof:
+                    self._observe_episode("arm/joint_effort", states[2][:self._dof], received)
             pos_list = states[0].copy()
             obs_dict = {f"{self.prefix}J{k+1}.pos": pos_list[k] for k in range(self._dof)}
             if self._jnt_obs_has_vel:
                 vel_list = states[1].copy()
                 obs_dict.update({f"{self.prefix}J{k+1}.vel": vel_list[k] for k in range(self._dof)})
         elif self._control_space == "cartesian":
-            if not self._rt_report_normal:
-                raise ConnectionError("RT Report for target robot NOT READY! ")
-
             with self._update_lock:
+                received = self._require_fresh_rt_feedback()
+                self._rt_observation_ns = received
                 pos_list = self.rt_actual_tcp_pose.copy()
                 vel_list = self.rt_actual_tcp_speed.copy()
                 # pos_cmd_list = self.rt_cmd_tcp_pose.copy()
                 # vel_cmd_list = self.rt_cmd_tcp_vel.copy()
-                # jpos_fbk_list = self.rt_actual_joint_pos.copy()
-                # jvel_fbk_list = self.rt_actual_joint_speed.copy()
+                if capture:
+                    self._observe_episode_joints(self.rt_actual_joint_pos, self.rt_actual_joint_speed, received)
+                    self._observe_episode("arm/ee_pose", pos_list, received)
 
             obs_dict = {f"{self.prefix}pose.x": pos_list[0], f"{self.prefix}pose.y": pos_list[1], f"{self.prefix}pose.z": pos_list[2], f"{self.prefix}pose.rx": pos_list[3], f"{self.prefix}pose.ry": pos_list[4], f"{self.prefix}pose.rz": pos_list[5]}
             if self._cart_obs_has_vel:
@@ -341,7 +395,13 @@ class UFRobot(Robot, Thread):
         if self._gripper_type > GripperType.NoGripper:
             if self._gripper_type == GripperType.xArmGripper:
                 code, grippos = self.real_arm.get_gripper_position()
+                if capture:
+                    received = time.monotonic_ns()
+                    if code or grippos is None or not np.isfinite(grippos):
+                        raise ConnectionError(f"xArm gripper feedback unavailable (SDK code {code}).")
                 grippos_norm = self._gripper_param.get_gripper_norm(grippos)
+                if capture:
+                    self._observe_episode("gripper/gripper_position", [np.clip(grippos_norm, 0, 1)], received)
             elif self._gripper_type == GripperType.xArmGripperG2:
                 code, grippos = self.real_arm.get_gripper_g2_position()
                 grippos_norm = self._gripper_param.get_gripper_norm(grippos)
@@ -358,6 +418,12 @@ class UFRobot(Robot, Thread):
             self.logs["read_pos_dt_s"] = time.perf_counter() - before_read_t
             obs_dict[f"{self.prefix}gripper.pos"] = grippos_norm
 
+        if capture and self._control_space == "joint":
+            code, pose = self.real_arm.get_position_aa(is_radian=True)
+            received = time.monotonic_ns()
+            if not code and pose is not None:
+                self._observe_episode("arm/ee_pose", pose[:6], received)
+
         # Capture images from cameras
         for cam_key, cam in self.cameras.items():
             before_camread_t = time.perf_counter()
@@ -373,54 +439,156 @@ class UFRobot(Robot, Thread):
 
         return obs_dict
 
-    def send_action(self, action: dict) -> np.ndarray:
-        if not self._is_connected:
-            raise ConnectionError()
+    def _observe_episode(self, key, values, received):
+        values = np.array(values, dtype=np.float64)
+        self.observation_samples["observation/" + key] = (values, received, bool(np.isfinite(values).all()))
+
+    def _observe_episode_joints(self, position, velocity, received):
+        self._observe_episode("arm/joint_position", position[:self._dof], received)
+        if velocity is not None and len(velocity) >= self._dof:
+            self._observe_episode("arm/joint_velocity", velocity[:self._dof], received)
+
+    def _require_fresh_rt_feedback(self, *, for_action=False):
+        # Called with the report lock held. An action needs the exact sample
+        # used by get_observation, even if a newer packet has since arrived.
+        stamp = self._rt_observation_ns if for_action else self.rt_receive_ns
+        if stamp is None and for_action:
+            stamp = self.rt_receive_ns
+        if not self._rt_report_normal or stamp is None or time.monotonic_ns() - stamp > RT_FEEDBACK_MAX_AGE_NS:
+            raise ConnectionError("xArm real-time feedback is unavailable or stale.")
+        return stamp
+
+    def _send_command(self, key, values, command, *args, **kwargs):
+        if not self.capture_episode_signals:
+            return command(*args, **kwargs)
+        submitted = time.monotonic_ns()
+        sample = np.asarray(values, dtype=np.float64)
+        self.action_samples["action/" + key] = (sample, submitted, False)
+        result = command(*args, **kwargs)
+        code = result[0] if isinstance(result, (list, tuple)) else result
+        self.action_samples["action/" + key] = (sample, submitted, code == 0)
+        if code in (APIState.NOT_CONNECTED, APIState.NO_TCP, APIState.RES_TIMEOUT, APIState.WAIT_FINISH_TIMEOUT):
+            raise ConnectionError(f"xArm connection failure submitting {key} (SDK code {code}).")
+        if code != 0:
+            logging.error("xArm rejected %s command (SDK code %s).", key, code)
+        return code
+
+    def _write_gripper_target(self, packet):
+        code, response = self.real_arm.getset_tgpio_modbus_data(packet)
+        if code == APIState.NORMAL:
+            if len(response) >= 3 and list(response[:2]) == [packet[0], packet[1] | 0x80]:
+                code = 0x80 + response[2]
+            elif len(response) < 6:
+                code = APIState.MODBUS_ERR_LENG
+            elif list(response[:6]) != packet[:6]:
+                code = APIState.RET_IS_INVALID
+        return code, response
+
+    def _wait_for_position_move(self, stop_requested):
+        deadline = time.monotonic() + POSITION_MOVE_TIMEOUT_S
+        idle_reads = 0
+        # Like the SDK, require a longer run of idle readings until activity is observed.
+        required_idle_reads = 10
+        while not stop_requested():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("xArm position move did not finish before the timeout.")
+            code, state = self.real_arm.get_state()
+            self._require_setup_status(code, "read position move state")
+            if state >= 4 or self.real_arm.error_code:
+                raise ConnectionError(f"xArm stopped during a position move (state {state}, controller error {self.real_arm.error_code}).")
+            if state in (0, 1):
+                required_idle_reads = 2
+            if state == 2 and not stop_requested():
+                code, queued = self.real_arm.get_cmdnum()
+                self._require_setup_status(code, "read position move queue")
+                idle_reads = idle_reads + 1 if queued == 0 else 0
+                if idle_reads >= required_idle_reads and not stop_requested():
+                    return True
+            else:
+                idle_reads = 0
+            if not stop_requested():
+                time.sleep(POSITION_MOVE_POLL_S)
+        self._require_setup_status(self.real_arm.set_state(4), "stop controller")
+        return False
+
+    def send_action(self, action: dict, *, stop_requested=None) -> np.ndarray:
+        if self.capture_episode_signals:
+            self.action_samples = {}
+        if not self._is_connected or (self.capture_episode_signals and not self.real_arm.connected):
+            raise ConnectionError("xArm is disconnected.")
         if self.real_arm.error_code != 0:
             return action
-        if self.config.no_action:
+        if self.config.no_action or (stop_requested and stop_requested()):
             return action
+        if self.capture_episode_signals:
+            keys = self.action_features
+            try:
+                targets = np.asarray([action[key] for key in keys])
+            except (KeyError, ValueError, TypeError) as exc:
+                raise OSError("xArm action must contain a numeric target for each controlled axis and gripper.") from exc
+            if targets.shape != (len(keys),) or targets.dtype.kind not in "fiu" or not np.isfinite(targets).all():
+                raise OSError("xArm action targets must be finite scalars.")
 
         before_write_t = time.perf_counter()
         if self._control_space == "joint":
             # first sync with gello or other control device SLOWLY!
             jnt_spd = (min(INIT_SYNC_JOINT_VELOCITY_RAD, self._max_joint_velocity)
                        if self._cmd_cnt < 20 else self._max_joint_velocity)
-            wait_ = True if self._cmd_cnt == 0 else False
+            first_joint_command = self._cmd_cnt == 0
+            cancellable_wait = first_joint_command and self.capture_episode_signals and stop_requested is not None
 
             cmd_list = [0]*(self._dof)
             for i in range(self._dof):
                 cmd_list[i] = action[f"{self.prefix}J{i+1}.pos"]
 
-            # TODO: make mode 6 compatible with wait=True
-            if wait_== False and self.real_arm.mode != 6:
-                self.real_arm.set_mode(6)
-                self.real_arm.set_state(0)
-                time.sleep(0.1)
-            elif wait_ and self.real_arm.mode != 0:
-                self.real_arm.set_mode(0)
-                self.real_arm.set_state(0)
+            mode = 0 if first_joint_command else 6
+            if self.real_arm.mode != mode:
+                result = self.real_arm.set_mode(mode)
+                if self.capture_episode_signals:
+                    self._require_setup_status(result, "set control mode")
+                if stop_requested and stop_requested():
+                    return action
+                result = self.real_arm.set_state(0)
+                if self.capture_episode_signals:
+                    self._require_setup_status(result, "enable control state")
                 time.sleep(0.1)
 
-            self.real_arm.set_servo_angle(angle=cmd_list[:self._dof], speed=jnt_spd, is_radian=True, wait=wait_)
+            if stop_requested and stop_requested():
+                return action
+            arm_result = self._send_command("arm/joint_position", cmd_list, self.real_arm.set_servo_angle,
+                               angle=cmd_list, speed=jnt_spd, is_radian=True,
+                               wait=first_joint_command and not cancellable_wait)
+            if cancellable_wait and arm_result == APIState.NORMAL and not self._wait_for_position_move(stop_requested):
+                return action
         elif self._control_space == "cartesian": # unit: mm?
             lin_spd = self._max_linear_velocity
 
-            if not self._rt_report_normal:
-                raise ConnectionError("RT Report for target robot NOT READY! ")
             cmd_list = [action[f"{self.prefix}pose.x"], action[f"{self.prefix}pose.y"], action[f"{self.prefix}pose.z"], action[f"{self.prefix}pose.rx"], action[f"{self.prefix}pose.ry"], action[f"{self.prefix}pose.rz"]]
-            self.real_arm.set_position_aa(axis_angle_pose=cmd_list, speed=lin_spd, is_radian=True, wait=False)
+            with self._update_lock:
+                self._require_fresh_rt_feedback(for_action=True)
+            if stop_requested and stop_requested():
+                return action
+            arm_result = self._send_command("arm/ee_pose", cmd_list, self.real_arm.set_position_aa,
+                               axis_angle_pose=cmd_list, speed=lin_spd, is_radian=True, wait=False)
             # self.real_arm.set_position(*cmd_list, radius=0, speed=lin_spd, is_radian=True, wait=False)
 
+        if self.capture_episode_signals and arm_result != APIState.NORMAL:
+            return action
         if self._cmd_cnt < 99999:
             self._cmd_cnt += 1 # CHECK!! possibility of overflow?
+        if stop_requested and stop_requested():
+            return action
         if self._gripper_type > GripperType.NoGripper:
             gripper_norm = action[f"{self.prefix}gripper.pos"]
             if self._gripper_type == GripperType.xArmGripper:
                 grippos = self._gripper_param.get_grippos(gripper_norm)
                 modbus_datas = [0x08, 0x10, 0x07, 0x00, 0x00, 0x02, 0x04]
                 modbus_datas.extend(list(struct.pack('>i', grippos)))
-                self.real_arm.getset_tgpio_modbus_data(modbus_datas)
+                grip = self._gripper_param
+                closedness = (grip.open_pos - grippos) / (grip.open_pos - grip.close_pos)
+                write_target = (self._write_gripper_target if self.capture_episode_signals
+                                else self.real_arm.getset_tgpio_modbus_data)
+                self._send_command("gripper/gripper_position", [closedness], write_target, modbus_datas)
                 # self.real_arm.set_gripper_position(grippos, wait=False, wait_motion=False) # CHECK! the command unit
             elif self._gripper_type == GripperType.xArmGripperG2:
                 grippos = self._gripper_param.get_grippos(gripper_norm)
@@ -457,21 +625,23 @@ class UFRobot(Robot, Thread):
         pass
 
     def disconnect(self) -> None:
-        if self.real_arm is not None and self.real_arm.connected:
-            self.real_arm.set_state(4) # stop
-            self.real_arm.set_mode(0)
-        if self._use_rt_report and self.is_alive():
-            self.report_stop_event.set()
-            self.join()
-        if self.real_arm is not None:
-            self.real_arm.disconnect()
-        # CHECK!! how about gripper? 
-
-        for cam in self.cameras.values():
-            if cam.is_connected:
-                cam.disconnect()
-
-        self._is_connected = False
+        self.report_stop_event.set()
+        try:
+            with ExitStack() as cleanup:
+                for camera in self.cameras.values():
+                    if camera.is_connected:
+                        cleanup.callback(camera.disconnect)
+                if self._use_rt_report and self.is_alive():
+                    cleanup.callback(self.join)
+                if self.real_arm is not None:
+                    cleanup.callback(self.real_arm.disconnect)
+                    if self.real_arm.connected:
+                        try:
+                            self._require_setup_status(self.real_arm.set_state(4), "stop controller")
+                        finally:
+                            self.real_arm.set_mode(0)
+        finally:
+            self._is_connected = False
 
     @property
     def is_calibrated(self) -> bool:
@@ -485,40 +655,47 @@ class UFRobot(Robot, Thread):
 
     def run(self):
         import socket
-        
-        robot_port = 30000 # DO NOT CHANGE
-        # create socket connection
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.setblocking(True)
-        sock.settimeout(1)
-        try:
-            sock.connect((self.config.robot_ip, robot_port))
 
-            buffer = sock.recv(4)
-            print(buffer)
-            while len(buffer) < 4:
-                buffer += sock.recv(4 - len(buffer))
-            size = convert.bytes_to_u32(buffer[:4])
-            print(f"UFACTORY Robot ({self.config.robot_ip}) RT Report Thread starts!! =======")
-            while not self.report_stop_event.is_set():
-                buffer += sock.recv(size - len(buffer))
-                if len(buffer) < size:
-                    continue
-                data = buffer[:size]
-                buffer = buffer[size:]
-                with self._update_lock:
-                    self.rt_actual_joint_pos = convert.bytes_to_fp32s(data[116:144], 7)
-                    self.rt_actual_joint_speed = convert.bytes_to_fp32s(data[144:172], 7)
-                    self.rt_cmd_tcp_pose = convert.bytes_to_fp32s(data[424:448], 6)
-                    self.rt_cmd_tcp_vel = convert.bytes_to_fp32s(data[448:472], 6)
-                    self.rt_actual_tcp_pose = convert.bytes_to_fp32s(data[472:496], 6)
-                    self.rt_actual_tcp_speed = convert.bytes_to_fp32s(data[496:520], 6)
-                self._rt_report_normal = True
+        def receive_exact(sock, length):
+            data = bytearray()
+            while len(data) < length and not self.report_stop_event.is_set():
+                chunk = sock.recv(min(length - len(data), 4096))
+                if not chunk:
+                    raise ConnectionError("xArm closed the real-time feedback socket.")
+                data.extend(chunk)
+            return data if len(data) == length else None
+
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.settimeout(1)
+                sock.connect((self.config.robot_ip, 30000))
+                while not self.report_stop_event.is_set():
+                    header = receive_exact(sock, 4)
+                    if header is None:
+                        break
+                    size = convert.bytes_to_u32(header)
+                    if size < 520:
+                        raise ConnectionError(f"xArm real-time report is too short ({size} bytes).")
+                    payload = receive_exact(sock, size - len(header))
+                    if payload is None:
+                        break
+                    data = header + payload
+                    received = time.monotonic_ns()
+                    with self._update_lock:
+                        self.rt_actual_joint_pos = convert.bytes_to_fp32s(data[116:144], 7)
+                        self.rt_actual_joint_speed = convert.bytes_to_fp32s(data[144:172], 7)
+                        self.rt_cmd_tcp_pose = convert.bytes_to_fp32s(data[424:448], 6)
+                        self.rt_cmd_tcp_vel = convert.bytes_to_fp32s(data[448:472], 6)
+                        self.rt_actual_tcp_pose = convert.bytes_to_fp32s(data[472:496], 6)
+                        self.rt_actual_tcp_speed = convert.bytes_to_fp32s(data[496:520], 6)
+                        self.rt_receive_ns = received
+                        self._rt_report_normal = True
+        except OSError as exc:
+            if not self.report_stop_event.is_set():
+                logging.warning("xArm real-time feedback stopped: %s", exc)
         finally:
-            try:
-                sock.close()
-            except Exception:
-                pass
-        self._rt_report_normal = False
-        print(f"UFACTORY Robot ({self.config.robot_ip}) RT Report Thread Exit!! =======")
+            with self._update_lock:
+                self._rt_report_normal = False
+                self.rt_receive_ns = None
+                self._rt_observation_ns = None

@@ -63,9 +63,7 @@ uf-robot-teleop --config_path="$CFG"
 
 Enter enables the selected arms and initializes/opens grippers. **Space** starts/pauses tracking; **Esc** stops and exits. Test one joint at a time before collecting data. Exit teleoperation first.
 
-Before recording, use the camera preflight below to select views and release the preview service. The original `uf-lerobot-record` command remains available.
-
-Recording: **Space** starts, **Right** saves, **Left** discards, **Esc** exits. Wait for saving to finish. Change `dataset.root` for a new dataset; add `-r` to append to the existing one.
+Use camera preflight below to select views before recording. The episode format supports the right xArm7 with GELLO or [SpaceMouse](liralab-xarm-spacemouse.md). Use `--format=lerobot` for the left or dual GELLO profiles.
 
 The original profiles use D455 `035622251296` and D415 `217222067304` at 640×480/30 fps. Preflight generates a separate 1280×720 configuration; it never overwrites these profiles. Dual recording opens each shared camera once.
 
@@ -101,7 +99,7 @@ For the optional board check, hold the existing 25 mm ChArUco board (ID35–69) 
 - Extrinsics `UNKNOWN`: no conclusion, for example the board is not visible or a selected view has no saved extrinsics.
 - Extrinsics `FAIL`: inspect board placement and camera mounts; persistent failure requires recalibration before using multi-camera geometry.
 
-If a requested board check returns `FAIL` or `UNKNOWN`, answer `Save this selection for RGB recording? [y/N]:` to decide once whether to proceed with unverified extrinsics. Skipping the board check deliberately selects RGB recording without verified extrinsics. Recording reuses this decision. A failed or cancelled preflight cannot silently reuse an older successful result.
+If a requested board check returns `FAIL` or `UNKNOWN`, the selection prompt lets you keep those views. The episode format requires resolving a `FAIL` before recording. For `UNKNOWN` or `SKIPPED`, the episode records that status alongside the archived transforms. A failed or cancelled preflight cannot silently reuse an older successful result.
 
 To inspect devices only:
 
@@ -113,38 +111,37 @@ For unattended selection, use `--cameras=2,3,6`. Add `--check-streams` and/or `-
 
 ### Recording: repeat as needed
 
-Exit teleoperation first. Edit `dataset.root`, `dataset.repo_id` and `dataset.single_task` in `$CFG`, then run:
+Exit teleoperation first. Set a collection root shared by both controllers and all operators on the station. The lab maintainer supplies the path and configures group write access, group inheritance and a default group-write ACL.
 
 ```bash
+export UF_COLLECTION_ROOT=/path/to/shared/xarm-collection
 uf-camera-record --config_path="$CFG"
 ```
 
-This reuses the saved views and reads the current robot, controller and dataset settings from `$CFG`. It does not repeat stability or board checks. It verifies that the saved cameras are still connected, pauses idle preview, launches the existing recorder and restores preview on exit. The recorder keeps its Enter/Space/arrow/Esc controls.
+Use `--collection-root` to override the environment setting. On startup choose or add a user and task. Every invocation creates a session under the shared root. `dataset.num_episodes` and `dataset.episode_time_s` set the number of kept trials and the time limit per trial.
 
-For a new dataset, edit `$CFG` or override its destination:
+- **Space** starts after initialization. **Right** ends the trial early. **Left** ends it with a default of discard. **Esc** exits and cancels the current trial.
+- At the end of a trial, enter its outcome and choose whether to keep it. Wait for **save finish** before starting the next trial. Failed trials can be kept. If a view captured no frames, the episode lists it in `missing_rgb` and saves the streams that were recorded. When a device disconnects during recording, control stops and the collector lets you keep the recorded portion as a failed trial before exiting.
+- Review the HDF5 and metadata in `<collection root>/<session ID>/episodes/episode_000000/`. Open RGB recordings in its `videos/` folder. The episode directory can be copied on its own.
+
+Episode recording accepts the calibrated fixed cameras 1, 2, 3 and 6 at 1280×720. It uses the saved camera selection, stores the actual RGB intrinsics and verified archived transforms, and reports the last board check status. If the board check failed, resolve the calibration issue and repeat preflight. Video keeps each camera's own frame rate. The HDF5 timestamp source marks each frame that used host receipt time, and the metadata reports capture gaps. The control loop uses 15 Hz when camera 2 is selected, otherwise 30 Hz.
+
+For the LeRobot workflow, edit `dataset.root`, `dataset.repo_id` and `dataset.single_task` in the profile. To append, keep the previous destination and camera selection:
 
 ```bash
-uf-camera-record --config_path="$CFG" \
-  --dataset-root=~/data/my_task --repo-id=local/my_task
+uf-camera-record --config_path="$CFG" --format=lerobot
+uf-camera-record --config_path="$CFG" --format=lerobot --resume
 ```
 
-To append, keep the same destination and camera selection:
-
-```bash
-uf-camera-record --config_path="$CFG" --resume
-```
-
-If you used destination overrides, pass them again when resuming. Changing controller, views, image size or dataset FPS requires a new dataset. Repeat preflight when changing camera selection, reconnecting cameras, moving mounts or investigating a camera problem; individual episodes and dataset-name changes do not require it.
-
-Only selected cameras are recorded at 1280×720. Including camera 2 gives a 15 fps dataset; selecting only 30 fps cameras gives 30 fps. A temporary camera assisting a single-view geometry check is never recorded. Source YAML files and calibration archives remain unchanged.
+Repeat preflight when you change the camera selection, reconnect devices, move a mount or investigate a stream issue.
 
 ### Workstation integration
 
-The existing `~/code/usc-camera-preview` project supplies inventory, the calibration archive and calibration environment. Both commands use its pinned, checksummed RSUSB SDK. Use the same `--preview-root`, `--calibration-python` and `--state-dir` overrides for both commands if needed. Register the commands with `uv pip install --no-deps -e .` in the existing LeRobot environment.
+The existing `~/code/usc-camera-preview` project supplies inventory, the calibration archive and calibration environment. Both commands use its pinned, checksummed RSUSB SDK. Use the same `--preview-root`, `--calibration-python` and `--state-dir` overrides for both commands if needed. Install the updated commands and their HDF5 dependency in the existing environment with `uv pip install --torch-backend cpu -e .`.
 
 Preflight reports are saved under `~/.local/state/xarm-preflight/runs/`; recording configurations and reports are under `recordings/`. Reports distinguish completed, skipped, failed and cancelled checks. The preview service must be idle before a camera check or recording takes ownership of it. Its prior running/stopped state is restored after completion, cancellation or error.
 
-Unless explicitly configured, generated recording YAML uses the validated low-latency H.264 settings. The core recorder loop is unchanged.
+Episode videos use H.264 with the encoder settings stored in episode metadata.
 
 ## Validation status
 

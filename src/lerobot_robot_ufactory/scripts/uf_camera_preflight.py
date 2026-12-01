@@ -1,4 +1,4 @@
-"""English camera preflight CLI; the recorder and calibration archives stay unchanged."""
+"""Camera preflight and recording entry points for the lab xArm setup."""
 
 import argparse
 import copy
@@ -66,6 +66,9 @@ def worker(args):
     """Runs in the existing calibration environment, not the LeRobot environment."""
     root = args.preview_root.expanduser().resolve()
     sys.path.insert(0, str(root))
+    if args.episode_calibration_worker:
+        print(json.dumps(calibration_archive(root), allow_nan=False))
+        return 0
     if args.inventory_worker:
         from preview import CAMERAS
         factories = json.loads((root/"factory_intrinsics_1280x720.json").read_text())["cameras"]
@@ -213,37 +216,51 @@ def board_check(args, session, selected, folder):
         return {"status": "UNKNOWN", "message": "Calibration checker failed: "+str(exc)}
 
 
-def record(config_path, resume):
+def record(config_path, resume, *, collection_context=None):
     command = [str(Path(sys.executable).with_name("uf-lerobot-record")), "--config_path="+str(config_path)]
     if resume:
         command.append("-r")
-    process = subprocess.Popen(command)
+    if collection_context is not None:
+        command.extend(["--collection-context", str(collection_context)])
+    process = None
     stopping = None
+    stop_forwarded = False
     previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
-    def stop(signum, _):
-        nonlocal stopping
-        if stopping is not None:
+
+    def request_child_stop():
+        nonlocal stop_forwarded
+        if stop_forwarded:
             return
-        stopping = time.monotonic()
-        print("Stopping the recorder and waiting for dataset finalization...", flush=True)
-        # Terminal Ctrl+C already reaches both parent and child. Sending it a
-        # second time could interrupt the child's dataset-finalization handler.
-        if signum == signal.SIGTERM:
+        stop_forwarded = True
+        try:
             process.send_signal(signal.SIGINT)
-    for sig in previous:
-        signal.signal(sig, stop)
+        except ProcessLookupError:
+            pass  # The recorder exited as the cancellation was delivered.
+
+    def stop(_signum, _frame):
+        nonlocal stopping
+        if stopping is None:
+            stopping = time.monotonic()
+            print("Stopping the recorder and waiting for dataset finalization...", flush=True)
+            if process is not None:
+                request_child_stop()
+
     try:
+        for sig in previous:
+            signal.signal(sig, stop)
+        process = subprocess.Popen(command)
+        if stopping is not None:
+            request_child_stop()
         while True:
             try:
                 code = process.wait(timeout=.5)
-                if stopping is not None:
+                if stopping is not None and code in (0, 130, -signal.SIGINT, -signal.SIGTERM):
                     raise KeyboardInterrupt
                 return code
             except subprocess.TimeoutExpired:
-                if stopping is not None and time.monotonic()-stopping > 60:
-                    process.terminate()
-                    process.wait(timeout=30)
-                    raise KeyboardInterrupt
+                if stopping is not None and time.monotonic() - stopping > 60:
+                    process.kill()
+                    return process.wait(timeout=30)
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
@@ -316,22 +333,50 @@ def record_saved(args, devices, sdk):
         if any(current[k] != checked[k] for k in ("serial", "backend", "fps")):
             raise ValueError("A selected camera profile changed. Run uf-camera-preflight again.")
     config, features = recording_config(args, chosen)
-    check_dataset(config, features, args.resume)
+    collection = None
+    if args.format == "lerobot":
+        check_dataset(config, features, args.resume)
+    else:
+        from lerobot_robot_ufactory.scripts._uf_lerobot.episode import camera_setup, validate_profile
+
+        validate_profile(config)
+        root = args.collection_root or os.environ.get("UF_COLLECTION_ROOT")
+        if not root:
+            raise ValueError("Set UF_COLLECTION_ROOT or pass --collection-root to the shared collection directory.")
+        if not sys.stdin.isatty():
+            raise ValueError("Episode recording requires an interactive terminal to choose the user, task, and outcome.")
+        board_status = preflight["extrinsics"]["status"]
+        if board_status == "FAIL":
+            raise ValueError("The board check failed. Verify the selected camera calibration before recording.")
+        calibration_id, archive = run_worker(args, "--episode-calibration-worker")
+        if board_status == "PASS" and preflight["extrinsics"].get("calibration_id") != calibration_id:
+            raise ValueError("The active calibration changed after preflight. Rerun camera preflight.")
+        collection = {
+            "root": str(Path(root).expanduser().resolve()), "board_status": board_status,
+            "cameras": camera_setup(chosen, calibration_id, archive),
+        }
     folder = make_run_folder(state, "recordings")
     config_path, report_path = folder/"record.yaml", folder/"report.json"
     config_path.write_text(yaml.safe_dump(config, sort_keys=False))
+    if collection is not None:
+        collection_path = folder / "collection.json"
+        write_json(collection_path, collection)
     report = {"status": "RUNNING", "preflight_report": str(report_file), "camera_sdk": sdk,
               "source_config": str(args.config_path.expanduser().resolve()),
               "recording_config": str(config_path), "selected_cameras": chosen,
-              "started_unix": time.time(), "resume": args.resume}
+              "started_unix": time.time(), "resume": args.resume, "format": args.format}
     write_json(report_path, report)
     print("Using saved cameras: "+", ".join(str(c["number"]) for c in chosen)+". Preflight checks will not run again.")
     if preflight["extrinsics"]["status"] != "PASS":
-        print("Saved choice: RGB recording with unverified extrinsics.")
+        print("Current camera geometry was not verified by a passing board check.")
     try:
         with preview_handoff():
-            report["recorder_exit_code"] = record(config_path, args.resume)
-        report["status"] = "COMPLETE" if report["recorder_exit_code"] == 0 else "FAIL"
+            if collection is None:
+                result = record(config_path, args.resume)
+            else:
+                result = record(config_path, False, collection_context=collection_path)
+        report["recorder_exit_code"] = result
+        report["status"] = {0: "COMPLETE", 130: "CANCELLED"}.get(result, "FAIL")
         return report["recorder_exit_code"]
     except KeyboardInterrupt:
         report["status"] = "CANCELLED"
@@ -471,9 +516,13 @@ def parse_args(argv=None, record_only=False):
     parser = argparse.ArgumentParser(description=(
         "Record with the saved camera selection, without repeating preflight checks." if record_only else
         "Select cameras once; optionally check streaming stability and saved extrinsics."))
-    parser.set_defaults(record_only=record_only, record=False, list=False, inventory_worker=False, board_worker=None)
+    parser.set_defaults(record_only=record_only, record=False, list=False, inventory_worker=False,
+                        board_worker=None, episode_calibration_worker=False)
     parser.add_argument("--config_path", type=Path, help="Existing xArm recording YAML; never overwritten")
-    parser.add_argument("--resume", action="store_true", help="Append to a compatible existing dataset")
+    parser.add_argument("--format", choices=("episode", "lerobot"), default="episode",
+                        help="Output format (default: episode)")
+    parser.add_argument("--collection-root", type=Path, help="Shared episode root; defaults to UF_COLLECTION_ROOT")
+    parser.add_argument("--resume", action="store_true", help="Append to an existing --format=lerobot dataset")
     parser.add_argument("--dataset-root", type=Path, help="Dataset directory for this run")
     parser.add_argument("--repo-id", help="Dataset repository ID for this run, e.g. local/my_task")
     parser.add_argument("--preview-root", type=Path, default=DEFAULT_PREVIEW_ROOT, help="Existing USC camera preview project")
@@ -494,18 +543,25 @@ def parse_args(argv=None, record_only=False):
         parser.add_argument("--record", action="store_true", help="Also launch recording afterward; normally use uf-camera-record separately")
         parser.add_argument("--inventory-worker", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--board-worker", type=Path, help=argparse.SUPPRESS)
+        parser.add_argument("--episode-calibration-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if not record_only and not 1 <= args.seconds <= 300:
         parser.error("--seconds must be between 1 and 300.")
     if args.resume and not (record_only or args.record):
-        parser.error("Use uf-camera-record --resume to append without repeating preflight.")
+        parser.error("Use uf-camera-record --format=lerobot --resume to append without repeating preflight.")
+    if (record_only or args.record) and args.format == "episode":
+        if args.resume or args.dataset_root or args.repo_id:
+            parser.error("--resume, --dataset-root, and --repo-id require --format=lerobot. "
+                         "Episode runs create a new session under --collection-root or UF_COLLECTION_ROOT.")
+    if args.format == "lerobot" and args.collection_root:
+        parser.error("--collection-root belongs to --format=episode.")
     args.preview_root = args.preview_root.expanduser().resolve()
     return args
 
 
 def main(record_only=False):
     args = parse_args(record_only=record_only)
-    if args.inventory_worker or args.board_worker:
+    if args.inventory_worker or args.board_worker or args.episode_calibration_worker:
         return worker(args)
     def interrupted(*_):
         raise KeyboardInterrupt

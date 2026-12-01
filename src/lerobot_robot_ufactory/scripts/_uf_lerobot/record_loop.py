@@ -1,5 +1,6 @@
 import logging
 import time
+from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 
 from lerobot.datasets import LeRobotDataset, safe_stop_image_writer
 from lerobot.processor import RobotAction, RobotObservation, RobotProcessorPipeline
@@ -33,6 +34,7 @@ def record_loop(
     display_data: bool = False,
     display_mode: str = "rerun",
     display_compressed_images: bool = False,
+    episode_recording=None,
 ):
     if dataset is not None and dataset.fps != fps:
         raise ValueError(f"The dataset fps should be equal to requested fps ({dataset.fps} != {fps}).")
@@ -62,7 +64,12 @@ def record_loop(
                 "For multi-teleop, the list must contain exactly one KeyboardTeleop and one arm teleoperator. Currently only supported for LeKiwi robot."
             )
 
-    last_robot_cmd = robot.get_observation()
+    def stop_requested():
+        return events.get("exit") or events.get("exit_early")
+
+    if stop_requested():
+        return
+    last_robot_cmd = robot.get_observation() if episode_recording is None else {}
     # only positional cmd for now: Remove velo from observation for cmd if needed!
     last_robot_cmd = { k: v for k,v in last_robot_cmd.items() if 'vel' not in k }
 
@@ -73,8 +80,7 @@ def record_loop(
     while timestamp < control_time_s:
         start_loop_t = time.perf_counter()
 
-        if events["exit_early"]:
-            events["exit_early"] = False
+        if stop_requested():
             break
 
         # Get robot observation
@@ -86,8 +92,15 @@ def record_loop(
         if dataset is not None:
             observation_frame = build_dataset_frame(dataset.features, obs_processed, prefix=OBS_STR)
 
+        if episode_recording is not None:
+            episode, cameras, videos = episode_recording
+            step_ns, indices, images = cameras.select(videos, include_images=display_data)
+            obs_processed.update(images)
+
         # Get action from teleop
         if isinstance(teleop, Teleoperator):
+            if isinstance(teleop, SpaceMouseTeleop):
+                teleop.send_feedback(obs)
             act = teleop.get_action()
             if robot.name == "unitree_g1":
                 teleop.send_feedback(obs)
@@ -121,11 +134,28 @@ def record_loop(
                 )
             continue
 
-        # Send action to robot
-        # Action can eventually be clipped using `max_relative_target`,
-        # so action actually sent is saved in the dataset. action = postprocessor.process(action)
-        # TODO(steven, pepijn, adil): we should use a pipeline step to clip the action, so the sent action is the action that we input to the robot.
-        _sent_action = robot.send_action(robot_action_to_send)
+        if stop_requested():
+            break
+        if episode_recording is None:
+            robot.send_action(robot_action_to_send)
+        else:
+            try:
+                robot.send_action(robot_action_to_send, stop_requested=stop_requested)
+            except OSError:
+                if robot.action_samples:
+                    episode.add_step(step_ns, robot.observation_samples, robot.action_samples, indices)
+                raise
+            stopping = stop_requested()
+            if robot.action_samples or not stopping:
+                episode.add_step(
+                    step_ns, robot.observation_samples, robot.action_samples, indices,
+                    interrupted=stopping,
+                )
+            if episode.command_failures:
+                logging.error("Command submission failed. Recording stopped for episode review.")
+                break
+            if stopping:
+                break
 
         # Write to dataset
         if dataset is not None:

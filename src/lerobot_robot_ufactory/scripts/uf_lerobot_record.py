@@ -1,9 +1,12 @@
 import sys
 import argparse
 import logging
+import signal
+import json
 import time
 from pathlib import Path
-from dataclasses import asdict
+from contextlib import ExitStack, nullcontext
+from dataclasses import asdict, replace
 from pprint import pformat
 import lerobot_robot_ufactory # patch
 from lerobot.scripts.lerobot_record import (
@@ -19,6 +22,7 @@ from lerobot.utils.visualization_utils import (
 from lerobot_robot_ufactory.configs import parser
 from lerobot_robot_ufactory.scripts._uf_lerobot.record_loop import record_loop  # 覆盖星号导入的原生 record_loop
 from lerobot_robot_ufactory.teleoperators.uf_mock_teleop import UFMockTeleop
+from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
 from lerobot_robot_ufactory.utils.gello_setup import (
@@ -31,9 +35,22 @@ def record(
     teleop_action_processor: RobotProcessorPipeline | None = None,
     robot_action_processor: RobotProcessorPipeline | None = None,
     robot_observation_processor: RobotProcessorPipeline | None = None,
-) -> LeRobotDataset:
+    *,
+    collection=None,
+) -> LeRobotDataset | None:
     init_logging()
     logging.info(pformat(asdict(cfg)))
+    if collection is not None:
+        from lerobot_robot_ufactory.scripts._uf_lerobot.episode import (
+            Episode, create_session, validate_setup_identity,
+        )
+        from lerobot_robot_ufactory.scripts._uf_lerobot.episode_rgb import CameraRig
+
+        validate_setup_identity(cfg.robot.id, getattr(cfg.robot, "robot_ip", None))
+        robot_config = replace(cfg.robot, cameras={})
+    else:
+        robot_config = cfg.robot
+
     if cfg.display_data:
         init_visualization(
             cfg.display_mode, session_name="recording", ip=cfg.display_ip, port=cfg.display_port
@@ -44,7 +61,7 @@ def record(
         else cfg.display_compressed_images
     )
 
-    robot = make_robot_from_config(cfg.robot)
+    robot = make_robot_from_config(robot_config)
     teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
 
     # Fall back to identity pipelines when the caller doesn't supply processors.
@@ -58,26 +75,34 @@ def record(
         robot_action_processor = robot_action_processor or _r
         robot_observation_processor = robot_observation_processor or _o
 
-    dataset_features = combine_feature_dicts(
-        aggregate_pipeline_dataset_features(
-            pipeline=teleop_action_processor,
-            initial_features=create_initial_features(
-                action=robot.action_features
-            ),  # TODO(steven, pepijn): in future this should be come from teleop or policy
-            use_videos=cfg.dataset.video,
-        ),
-        aggregate_pipeline_dataset_features(
-            pipeline=robot_observation_processor,
-            initial_features=create_initial_features(observation=robot.observation_features),
-            use_videos=cfg.dataset.video,
-        ),
-    )
+    if collection is None:
+        dataset_features = combine_feature_dicts(
+            aggregate_pipeline_dataset_features(
+                pipeline=teleop_action_processor,
+                initial_features=create_initial_features(
+                    action=robot.action_features
+                ),  # TODO(steven, pepijn): in future this should be come from teleop or policy
+                use_videos=cfg.dataset.video,
+            ),
+            aggregate_pipeline_dataset_features(
+                pipeline=robot_observation_processor,
+                initial_features=create_initial_features(observation=robot.observation_features),
+                use_videos=cfg.dataset.video,
+            ),
+        )
 
     dataset = None
     listener = None
+    resources = ExitStack()
+    devices_closed = False
+    shutdown_errors = []
 
     try:
-        if cfg.resume:
+        if collection is not None:
+            session_dir, session = create_session(Path(collection["root"]))
+            cameras = resources.enter_context(CameraRig(collection["cameras"], collection["board_status"]))
+            robot.capture_episode_signals = True
+        elif cfg.resume:
             num_cameras = len(robot.cameras) if hasattr(robot, 'cameras') else 0
             dataset = LeRobotDataset.resume(
                 cfg.dataset.repo_id,
@@ -126,7 +151,7 @@ def record(
             teleop.connect()
         robot.connect()
 
-        if not cfg.dataset.streaming_encoding:
+        if collection is None and not cfg.dataset.streaming_encoding:
             logging.info(
                 "Streaming encoding is disabled. If you have capable hardware, consider enabling it for way faster episode saving. --dataset.streaming_encoding=true --dataset.encoder_threads=2 # --dataset.rgb_encoder.vcodec=auto. More info in the documentation: https://huggingface.co/docs/lerobot/streaming_video_encoding"
             )
@@ -148,22 +173,28 @@ def record(
         }
         kb_state = KeyboardState(key_dict=_key_dict, events=_events)
 
+        recording_help = ('⌨   [ESC] Exit  [←] Stop (default discard)  [→] Stop'
+                          if collection is not None else '⌨   [ESC] Exit  [←] Discard(Rerecord)  [→] Save')
+
         def on_key_press(key):
             if key == 'key.enter':
                 if kb_state.get_event('recorded'):
-                    print('⌨   [ESC] Exit  [←] Discard(Rerecord)  [→] Save')
+                    print(recording_help)
                 else:
                     print('⌨   [ESC] Exit  [Space] Start Record')
             elif key == 'key.esc':
                 kb_state.set_event('exit_early', True)
-            elif key == 'key.left':
-                kb_state.set_event('rerecord_episode', True)
+            elif key in ('key.left', 'key.right') and kb_state.get_event('recorded'):
+                if key == 'key.left':
+                    kb_state.set_event('rerecord_episode', True)
                 kb_state.set_event('exit_early', True)
-            elif key == 'key.right':
-                kb_state.set_event('exit_early', True)
-            elif key == 'key.space':
-                if not kb_state.get_event('recorded'):
-                    kb_state.set_event('recorded', True)
+            elif key == 'key.space' and not kb_state.get_event('recorded'):
+                kb_state.set_event('rerecord_episode', False)
+                kb_state.set_event('exit_early', False)
+                kb_state.set_event('recorded', True)
+
+        def stop_requested():
+            return kb_state.get_event("exit") or kb_state.get_event("exit_early")
 
         listener, kb_state = register_keyboard_controls(
             kb_state=kb_state,
@@ -177,10 +208,14 @@ def record(
             kb_state.set_event('recorded', True)
             print('\n********** Episode Record Loop Start **********')
 
-        with VideoEncodingManager(dataset):
+        with VideoEncodingManager(dataset) if dataset is not None else nullcontext():
             recorded_episodes = 0
             while not kb_state.get_event('exit') and recorded_episodes < cfg.dataset.num_episodes:
                 time.sleep(0.01)
+                if kb_state.get_event('exit'):
+                    break
+                if collection is not None:
+                    cameras.check()
 
                 if teleop is not None and isinstance(teleop, UFMockTeleop):
                     if kb_state.get_event('exit'):
@@ -196,30 +231,100 @@ def record(
                     kb_state.set_event('recorded', True)
 
                 if kb_state.get_event('recorded'):
-                    kb_state.set_event("rerecord_episode", False)
-                    kb_state.set_event("exit_early", False)
-                    if is_uf_teleop:
-                        robot.configure()
-                        obs = robot.get_observation()
-                        teleop.set_teleop_enabled(True, obs)
-                    print(f'Recording episode {dataset.num_episodes}')
+                    if is_uf_teleop and not kb_state.get_event('exit_early'):
+                        if not isinstance(teleop, SpaceMouseTeleop):
+                            if collection is not None:
+                                robot.configure(stop_requested=stop_requested)
+                            else:
+                                robot.configure()
+                        if kb_state.get_event('exit'):
+                            break
+                        if not stop_requested():
+                            obs = robot.get_observation()
+                            if not stop_requested():
+                                teleop.set_teleop_enabled(True, obs)
+                    if collection is not None:
+                        number = recorded_episodes
+                    else:
+                        number = dataset.num_episodes
+                    print(f'Recording episode {number}')
                     if listener:
-                        print('⌨   [ESC] Exit  [←] Discard(Rerecord)  [→] Save')
-                    record_loop(
-                        robot=robot,
-                        events=kb_state.events,
-                        fps=cfg.dataset.fps,
+                        print(recording_help)
+                    loop_args = dict(
+                        robot=robot, events=kb_state.events, fps=cfg.dataset.fps,
                         teleop_action_processor=teleop_action_processor,
                         robot_action_processor=robot_action_processor,
                         robot_observation_processor=robot_observation_processor,
-                        teleop=teleop,
-                        dataset=dataset,
-                        control_time_s=cfg.dataset.episode_time_s,
-                        single_task=cfg.dataset.single_task,
-                        display_data=cfg.display_data,
-                        display_mode=cfg.display_mode,
+                        teleop=teleop, control_time_s=cfg.dataset.episode_time_s,
+                        display_data=cfg.display_data, display_mode=cfg.display_mode,
                         display_compressed_images=display_compressed_images,
                     )
+                    if collection is None:
+                        record_loop(**loop_args, dataset=dataset, single_task=cfg.dataset.single_task)
+                    else:
+                        acquisition_error = None
+                        with Episode(session_dir, session, number, robot, teleop, cfg.dataset.fps) as episode:
+                            with cameras.capture(episode) as videos:
+                                keep_devices_connected = False
+                                try:
+                                    try:
+                                        record_loop(**loop_args, episode_recording=(episode, cameras, videos))
+                                        cameras.check()
+                                        cameras.check_writers(videos)
+                                    except OSError as exc:
+                                        acquisition_error = exc
+                                    finally:
+                                        teleop.set_teleop_enabled(False)
+                                    keep_devices_connected = acquisition_error is None and not kb_state.get_event("exit")
+                                finally:
+                                    if not keep_devices_connected:
+                                        shutdown_errors.extend(close_devices(robot, teleop))
+                                        devices_closed = True
+                            if acquisition_error is None:
+                                try:
+                                    cameras.check_writers(videos)
+                                except OSError as exc:
+                                    acquisition_error = exc
+                            if acquisition_error is not None:
+                                if not devices_closed:
+                                    shutdown_errors.extend(close_devices(robot, teleop))
+                                    devices_closed = True
+                                episode.acquisition_error = {"type": type(acquisition_error).__name__,
+                                                             "message": str(acquisition_error)}
+                                logging.error("Acquisition stopped: %s", acquisition_error)
+                            if kb_state.get_event("exit"):
+                                break
+                            if listener is not None:
+                                listener.stop()
+                                listener = None
+                            if episode.steps:
+                                outcome, keep = review_episode(
+                                    default_discard=kb_state.get_event("rerecord_episode"),
+                                    command_failed=bool(episode.command_failures),
+                                    acquisition_failed=acquisition_error is not None,
+                                )
+                                if keep:
+                                    camera_results = cameras.results(videos, episode.duration_ns)
+                                    episode.finalize(outcome, camera_results, episode.duration_ns)
+                                    recorded_episodes += 1
+                                    print(f"[Episode {number}] save finish", flush=True)
+                            else:
+                                print("Episode stopped before the first control step. Nothing was saved.")
+                        if acquisition_error is not None:
+                            raise acquisition_error
+                        if recorded_episodes < cfg.dataset.num_episodes:
+                            kb_state.set_event("recorded", False)
+                            kb_state.set_event("rerecord_episode", False)
+                            kb_state.set_event("exit_early", False)
+                            listener, kb_state = register_keyboard_controls(
+                                kb_state=kb_state, on_press=on_key_press, help_text="Episode Record Loop"
+                            )
+                            if listener is not None:
+                                print("⌨   [ESC] Exit  [Space] Start Record")
+                            else:
+                                input("⌨   Press Enter to start the next episode >>> ")
+                                kb_state.set_event("recorded", True)
+                        continue
                 else:
                     continue
                 if kb_state.get_event('exit'):
@@ -242,10 +347,14 @@ def record(
                 if kb_state.get_event('recorded') and not kb_state.get_event('exit'):
                     if is_uf_teleop:
                         teleop.set_teleop_enabled(False)
-                    print(f'[Episode {dataset.num_episodes}] saving ...')
-                    dataset.save_episode()
-                    print(f'[Episode {dataset.num_episodes}] save finish')
-                    recorded_episodes += 1
+                    if dataset.has_pending_frames():
+                        print(f'[Episode {dataset.num_episodes}] saving ...')
+                        dataset.save_episode()
+                        print(f'[Episode {dataset.num_episodes}] save finish')
+                        recorded_episodes += 1
+                    else:
+                        print('Episode stopped before the first control step. Nothing was saved.')
+                    kb_state.set_event('exit_early', False)
                     kb_state.set_event('recorded', False)
                     if listener:
                         print('⌨   [ESC] Exit  [Space] Start Record')
@@ -255,10 +364,15 @@ def record(
     finally:
         print('\n********** Episode Record Loop Exit **********')
 
-        close_devices(robot, teleop)
-
-        if listener is not None:
-            listener.stop()
+        try:
+            if not devices_closed:
+                shutdown_errors.extend(close_devices(robot, teleop))
+        finally:
+            try:
+                if listener is not None:
+                    listener.stop()
+            finally:
+                resources.close()
 
         if dataset:
             dataset.finalize()
@@ -266,18 +380,60 @@ def record(
         if cfg.display_data:
             shutdown_visualization(cfg.display_mode)
 
-        if cfg.dataset.push_to_hub:
+        if collection is None and cfg.dataset.push_to_hub:
             if dataset and dataset.num_episodes > 0:
                 dataset.push_to_hub(tags=cfg.dataset.tags, private=cfg.dataset.private)
             else:
                 logging.warning('No episodes saved — skipping push to hub')
+        if collection is not None and shutdown_errors:
+            raise ConnectionError(f"Device shutdown failed: {shutdown_errors[0]}") from shutdown_errors[0]
+    if collection is not None and kb_state.get_event("exit"):
+        raise KeyboardInterrupt
     return dataset
+
+def review_episode(*, default_discard, command_failed, acquisition_failed):
+    allowed = ("fail",) if acquisition_failed else ("success", "fail")
+    default = "fail" if (command_failed or acquisition_failed) else ""
+    while True:
+        answer = input(f"Episode outcome ({'/'.join(allowed)}){' [fail]' if default else ''}: ").strip().lower()
+        outcome = {"s": "success", "f": "fail"}.get(answer, answer) or default
+        if outcome in allowed:
+            break
+    while True:
+        answer = input(f"Keep the episode? [{'y/N' if default_discard else 'Y/n'}]: ").strip().lower()
+        if not answer:
+            return outcome, not default_discard
+        if answer in ("yes", "no", "y", "n"):
+            return outcome, answer in ("yes", "y")
+
 
 @parser.wrap()
 def get_cfg(cfg: RecordConfig) -> RecordConfig:
     return cfg
 
 def main():
+    interrupted = False
+
+    def interrupt_once(_signum, _frame):
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise KeyboardInterrupt
+
+    signals = (signal.SIGINT, signal.SIGTERM)
+    previous = {sig: signal.getsignal(sig) for sig in signals}
+    try:
+        for sig in signals:
+            signal.signal(sig, interrupt_once)
+        return _run_record_command()
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def _run_record_command():
     arg_parser = argparse.ArgumentParser(description='configuration args')
     arg_parser.add_argument('--check-config', action='store_true',
                             help='Parse/check mappings without opening any hardware')
@@ -289,6 +445,7 @@ def main():
                        action='store_true',
                        default=False,
                        help='Streaming encoding or not')
+    arg_parser.add_argument("--collection-context", type=Path, help=argparse.SUPPRESS)
     args, unknown = arg_parser.parse_known_args()
     sys.argv = [sys.argv[0]] + unknown
     register_third_party_plugins()
@@ -305,8 +462,20 @@ def main():
     if args.streaming_encoding and not cfg.dataset.streaming_encoding:
         cfg.dataset.streaming_encoding = True
     confirm_gello_start(cfg)
-    record(cfg)
+    collection = (json.loads(args.collection_context.read_text(encoding="utf-8"))
+                  if args.collection_context else None)
+    try:
+        record(cfg, collection=collection) if collection is not None else record(cfg)
+    except (EOFError, KeyboardInterrupt):
+        if collection is None:
+            raise
+        return 130
+    except (OSError, RuntimeError, ValueError) as exc:
+        if collection is None:
+            raise
+        print(f"Recording failed: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())
