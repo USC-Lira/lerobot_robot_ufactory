@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import os
 import signal
 import shutil
 import struct
@@ -1071,3 +1072,32 @@ def test_camera_failure_during_first_gello_move_stops_arm_before_gripper(hardwar
     arm.getset_tgpio_modbus_data.assert_not_called()
     folder, = root.glob("*/episodes/*")
     assert json.loads((folder / "metadata.json").read_text())["outcome"] == "fail"
+
+
+def test_one_arm_cannot_be_opened_by_two_programs(monkeypatch):
+    from lerobot_robot_ufactory.robots.uf_robot import uf_robot
+    from lerobot_robot_ufactory.robots.uf_robot.uf_robot_config import UFRobotConfig
+
+    first = uf_robot.acquire_arm_lock("192.168.1.216")
+    other_arm = uf_robot.acquire_arm_lock("192.168.1.239")
+    sdk = Mock()
+    monkeypatch.setattr(uf_robot, "XArmAPI", sdk)
+    robot = UFRobot(UFRobotConfig(robot_ip="192.168.1.216", robot_dof=7))
+    with pytest.raises(ConnectionError, match="already in use"):
+        robot.connect()
+    sdk.assert_not_called()  # Refused before any controller connection was made.
+    os.close(first)
+    os.close(other_arm)
+    again = uf_robot.acquire_arm_lock("192.168.1.216")
+    os.close(again)
+
+
+def test_disconnect_releases_the_arm_lock(monkeypatch):
+    from lerobot_robot_ufactory.robots.uf_robot import uf_robot
+    from lerobot_robot_ufactory.robots.uf_robot.uf_robot_config import UFRobotConfig
+
+    monkeypatch.setattr(uf_robot, "XArmAPI", Mock(return_value=Mock(connected=False)))
+    robot = UFRobot(UFRobotConfig(robot_ip="192.168.1.216", robot_dof=7))
+    with pytest.raises(ConnectionError):
+        robot.connect()  # The controller is unreachable; cleanup must free the lock.
+    os.close(uf_robot.acquire_arm_lock("192.168.1.216"))
