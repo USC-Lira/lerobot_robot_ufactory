@@ -135,7 +135,7 @@ class MultipleUFRobot(Robot):
 
     def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
         if self._is_async_action:
-            for key, robot in self.robots.items():
+            for key in self.robots:
                 action_subset = {k: v for k, v in action.items() if k.startswith(f"{key}.")}
                 self.action_queues[key].put(action_subset)
         else:

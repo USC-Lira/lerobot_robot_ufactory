@@ -18,7 +18,7 @@ from test_robot_episode import hardware  # noqa: F401
 
 
 @pytest.mark.parametrize("how", ["right_arrow", "time_limit"])
-def test_arm_is_stopped_before_the_trial_review(hardware, monkeypatch, how):
+def test_arm_is_stopped_before_the_trial_review(hardware, monkeypatch, how):  # noqa: F811
     record, arm, _ = hardware("gello")
     teleop = uf_lerobot_record.make_teleoperator_from_config(None)
     kb = None
@@ -52,7 +52,7 @@ def test_arm_is_stopped_before_the_trial_review(hardware, monkeypatch, how):
     assert stopped_at_review == [True]
 
 
-def test_spacemouse_reenables_the_arm_for_the_next_trial(hardware, monkeypatch):
+def test_spacemouse_reenables_the_arm_for_the_next_trial(hardware, monkeypatch):  # noqa: F811
     record, arm, root = hardware("spacemouse", num_episodes=2)
     record(["n", "Collector", "n", "Task", "Instructions", "success", "yes", "success", "yes"])
     assert len(list(root.glob("*/episodes/episode_*"))) == 2

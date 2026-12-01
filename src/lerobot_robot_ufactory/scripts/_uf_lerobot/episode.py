@@ -769,7 +769,8 @@ def _validate_episode(folder, session):
                         and stream.codec_context.pix_fmt == rgb["encoding"]["pixel_format"],
                         f"{camera_id} codec or pixel format")
                 count = 0
-                for count, frame in enumerate(video.decode(stream), 1):
+                for frame in video.decode(stream):
+                    count += 1
                     require((frame.width, frame.height) == (rgb["width"], rgb["height"]),
                             f"{camera_id} dimensions")
                 require(count == len(times), f"{camera_id} decoded frame count")

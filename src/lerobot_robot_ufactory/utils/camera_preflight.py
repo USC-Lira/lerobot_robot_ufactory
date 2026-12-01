@@ -73,7 +73,7 @@ def session_config(original, chosen):
     names = [aliases.get(c["serial"], c["key"]) for c in chosen]
     if len(set(names)) != len(names):
         raise ValueError("Camera aliases must be distinct in the recording configuration.")
-    robot["cameras"] = {name: camera_config(spec) for name, spec in zip(names, chosen)}
+    robot["cameras"] = {name: camera_config(spec) for name, spec in zip(names, chosen, strict=True)}
     result["dataset"]["fps"] = min(c["fps"] for c in chosen)
     # AV1 startup held up live camera readers on this workstation. Keep explicit
     # user encoder choices; otherwise use the tested low-latency CPU H.264 profile.
@@ -103,7 +103,7 @@ def check_dataset(config, features, resume=False):
 
 
 def summarize_samples(times, duration, target_fps, timeouts=0, error=None, tail=0.):
-    gaps = [b-a for a, b in zip(times, times[1:])]
+    gaps = [b-a for a, b in zip(times, times[1:], strict=False)]
     maximum = max([tail, *gaps], default=duration)
     fps = (len(times)-1)/(times[-1]-times[0]) if len(times) > 1 else 0.
     status = "FAIL" if error or len(times) < 2 or maximum >= 1. else "PASS"

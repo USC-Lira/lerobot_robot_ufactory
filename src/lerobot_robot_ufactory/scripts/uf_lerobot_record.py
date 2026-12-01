@@ -7,7 +7,7 @@ from pathlib import Path
 from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, replace
 from pprint import pformat
-import lerobot_robot_ufactory # patch
+import lerobot_robot_ufactory  # noqa: F401  (registers this package's plugins)
 from lerobot.scripts.lerobot_record import (
     RecordConfig, RobotProcessorPipeline, LeRobotDataset, VideoEncodingManager,
     init_logging, make_robot_from_config, make_teleoperator_from_config, make_default_processors,

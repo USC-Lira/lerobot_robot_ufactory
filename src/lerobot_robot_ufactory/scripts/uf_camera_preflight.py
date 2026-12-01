@@ -348,7 +348,7 @@ def record_saved(args, devices, sdk):
     if missing:
         raise ValueError("Saved cameras are not connected: "+", ".join(missing)+". Reconnect them or rerun preflight.")
     chosen = select_cameras(",".join(str(by_serial[s]["number"]) for s in serials), devices)
-    for current, checked in zip(chosen, preflight["selected_cameras"]):
+    for current, checked in zip(chosen, preflight["selected_cameras"], strict=True):
         if any(current[k] != checked[k] for k in ("serial", "backend", "fps")):
             raise ValueError("A selected camera profile changed. Run uf-camera-preflight again.")
     config, features = recording_config(args, chosen)

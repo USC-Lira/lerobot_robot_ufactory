@@ -170,14 +170,14 @@ class SpaceMouseTeleop(UFBaseTeleop):
         # Bound vector speed, including diagonal motions; never accumulate an unreachable target.
         translation = state[:3] / max(1.0, np.linalg.norm(state[:3]))
         rotation = state[3:] / max(1.0, np.linalg.norm(state[3:]))
-        for key, delta in zip(POSE_KEYS[:3], translation * self.config.max_pos_speed * dt):
+        for key, delta in zip(POSE_KEYS[:3], translation * self.config.max_pos_speed * dt, strict=True):
             action[key] += float(delta)
         if np.any(rotation):
             current = cv2.Rodrigues(np.array([action[key] for key in POSE_KEYS[3:]]))[0]
             increment = cv2.Rodrigues(rotation * np.deg2rad(self.config.max_rot_speed) * dt)[0]
             # Left multiplication applies rotation about the fixed robot-base axes.
             target = cv2.Rodrigues(increment @ current)[0].ravel()
-            action.update(zip(POSE_KEYS[3:], map(float, target)))
+            action.update(zip(POSE_KEYS[3:], map(float, target), strict=True))
         if self.config.use_gripper:
             direction = int(self.is_button_pressed(1)) - int(self.is_button_pressed(0))
             self._gripper_target = float(np.clip(

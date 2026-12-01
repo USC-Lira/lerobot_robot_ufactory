@@ -2,10 +2,9 @@ import sys
 import argparse
 import logging
 import time
-from pathlib import Path
 from dataclasses import asdict, dataclass
 from pprint import pformat
-import lerobot_robot_ufactory # patch
+import lerobot_robot_ufactory  # noqa: F401  (registers this package's plugins)
 from lerobot.processor import (
     make_default_processors,
 )

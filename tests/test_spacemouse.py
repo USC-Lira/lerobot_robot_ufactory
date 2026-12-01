@@ -26,7 +26,7 @@ def clock(monkeypatch):
 
 
 def observation():
-    return dict(zip(KEYS, (300.0, 0.0, 400.0, 0.2, -0.3, 1.0))) | {"gripper.pos": 0.3}
+    return dict(zip(KEYS, (300.0, 0.0, 400.0, 0.2, -0.3, 1.0), strict=True)) | {"gripper.pos": 0.3}
 
 
 def connected(clock):
