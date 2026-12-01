@@ -24,6 +24,7 @@ from lerobot.utils.utils import (
 )
 from lerobot_robot_ufactory.configs import parser
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
+from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 from lerobot_robot_ufactory.utils.gello_setup import (
@@ -183,8 +184,12 @@ def main():
         print('Configuration structure OK. Hardware availability, pairing and motion are not tested.')
         return
     confirm_gello_start(cfg)
-    teleop_loop(cfg)
+    try:
+        with stop_on_signals():
+            teleop_loop(cfg)
+    except KeyboardInterrupt:
+        return 130
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

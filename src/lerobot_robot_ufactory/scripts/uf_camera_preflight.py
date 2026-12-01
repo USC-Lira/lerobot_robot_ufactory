@@ -12,6 +12,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+# This file also runs as a helper under the camera project's own Python, which does not
+# have this package installed: import lerobot_robot_ufactory only inside functions.
 
 DEFAULT_PREVIEW_ROOT = Path.home()/"code/usc-camera-preview"
 
@@ -217,6 +219,7 @@ def board_check(args, session, selected, folder):
 
 
 def record(config_path, resume, *, collection_context=None):
+    from lerobot_robot_ufactory.utils.stop_signals import STOP_SIGNALS, detach_from_terminal
     command = [str(Path(sys.executable).with_name("uf-lerobot-record")), "--config_path="+str(config_path)]
     if resume:
         command.append("-r")
@@ -225,7 +228,7 @@ def record(config_path, resume, *, collection_context=None):
     process = None
     stopping = None
     stop_forwarded = False
-    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    previous = {sig: signal.getsignal(sig) for sig in STOP_SIGNALS}
 
     def request_child_stop():
         nonlocal stop_forwarded
@@ -237,8 +240,10 @@ def record(config_path, resume, *, collection_context=None):
         except ProcessLookupError:
             pass  # The recorder exited as the cancellation was delivered.
 
-    def stop(_signum, _frame):
+    def stop(signum, _frame):
         nonlocal stopping
+        if signum == signal.SIGHUP:
+            detach_from_terminal()
         if stopping is None:
             stopping = time.monotonic()
             print("Stopping the recorder and waiting for dataset finalization...", flush=True)
@@ -563,11 +568,10 @@ def main(record_only=False):
     args = parse_args(record_only=record_only)
     if args.inventory_worker or args.board_worker or args.episode_calibration_worker:
         return worker(args)
-    def interrupted(*_):
-        raise KeyboardInterrupt
-    signal.signal(signal.SIGTERM, interrupted)
+    from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
     try:
-        return run(args)
+        with stop_on_signals():
+            return run(args)
     except KeyboardInterrupt:
         print("Cancelled. Camera resources have been released.", file=sys.stderr)
         return 130

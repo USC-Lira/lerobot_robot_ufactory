@@ -1,7 +1,6 @@
 import sys
 import argparse
 import logging
-import signal
 import json
 import time
 from pathlib import Path
@@ -25,6 +24,7 @@ from lerobot_robot_ufactory.teleoperators.uf_mock_teleop import UFMockTeleop
 from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
+from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
 from lerobot_robot_ufactory.utils.gello_setup import (
     close_devices, confirm_gello_start, validate_gello_config,
 )
@@ -414,25 +414,11 @@ def get_cfg(cfg: RecordConfig) -> RecordConfig:
     return cfg
 
 def main():
-    interrupted = False
-
-    def interrupt_once(_signum, _frame):
-        nonlocal interrupted
-        if not interrupted:
-            interrupted = True
-            raise KeyboardInterrupt
-
-    signals = (signal.SIGINT, signal.SIGTERM)
-    previous = {sig: signal.getsignal(sig) for sig in signals}
     try:
-        for sig in signals:
-            signal.signal(sig, interrupt_once)
-        return _run_record_command()
+        with stop_on_signals():
+            return _run_record_command()
     except KeyboardInterrupt:
         return 130
-    finally:
-        for sig, handler in previous.items():
-            signal.signal(sig, handler)
 
 
 def _run_record_command():
