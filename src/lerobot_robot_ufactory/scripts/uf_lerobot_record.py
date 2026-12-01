@@ -194,7 +194,9 @@ def record(
                 kb_state.set_event('recorded', True)
 
         def stop_requested():
-            return kb_state.get_event("exit") or kb_state.get_event("exit_early")
+            if kb_state.get_event("exit") or kb_state.get_event("exit_early"):
+                return True
+            return collection is not None and cameras.failed()
 
         listener, kb_state = register_keyboard_controls(
             kb_state=kb_state,

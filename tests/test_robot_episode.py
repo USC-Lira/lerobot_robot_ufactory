@@ -1043,3 +1043,31 @@ def test_ctrl_c_while_closing_video_waits_for_encoder(tmp_path):
     # The interrupted join is retried before the folder can be cleaned up.
     assert video.thread.join.call_count == 2
     assert video.stop.is_set()
+
+
+def test_camera_failure_during_first_gello_move_stops_arm_before_gripper(hardware, monkeypatch):
+    record, arm, root = hardware("gello")
+    arm.mode = 0
+    rigs = []
+    rig_class = episode_rgb.CameraRig
+    original_enter = rig_class.__enter__
+
+    def enter(rig):
+        rigs.append(rig)
+        return original_enter(rig)
+
+    def state():
+        # The camera drops out while the controller is still moving to the leader pose.
+        with rigs[0].lock:
+            rigs[0].errors["external_1"] = OSError("camera unplugged")
+        return APIState.NORMAL, 1
+
+    monkeypatch.setattr(rig_class, "__enter__", enter)
+    arm.get_state.side_effect = state
+    with pytest.raises(ConnectionError, match="camera unplugged"):
+        record(["n", "Collector", "n", "Task", "Instructions", "", "yes"])
+    arm.get_state.assert_called_once()
+    arm.set_state.assert_any_call(4)
+    arm.getset_tgpio_modbus_data.assert_not_called()
+    folder, = root.glob("*/episodes/*")
+    assert json.loads((folder / "metadata.json").read_text())["outcome"] == "fail"

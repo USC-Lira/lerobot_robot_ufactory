@@ -65,7 +65,10 @@ def record_loop(
             )
 
     def stop_requested():
-        return events.get("exit") or events.get("exit_early")
+        if events.get("exit") or events.get("exit_early"):
+            return True
+        # A failed camera stops the arm at once; the caller then reports the failure.
+        return episode_recording is not None and episode_recording[1].failed(episode_recording[2])
 
     if stop_requested():
         return

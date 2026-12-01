@@ -152,6 +152,13 @@ class CameraRig:
         for thread in self.readers:
             thread.join()
 
+    def failed(self, videos=None):
+        """True once any camera or video writer has failed; used to stop the arm."""
+        with self.lock:
+            if self.errors:
+                return True
+        return any(writer.error is not None for writer in (videos or {}).values())
+
     def check(self):
         with self.lock:
             if self.errors:
