@@ -214,6 +214,14 @@ def create_session(root):
     return folder, session
 
 
+def flush_to_disk(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def pose_to_m_xyzw(pose):
     pose = np.asarray(pose, dtype=np.float64)
     angle = np.linalg.norm(pose[3:])
@@ -538,9 +546,13 @@ class Episode:
                 )
         write_json(self.temporary / "metadata.json", metadata)
         validate_episode(self.temporary, self.session)
+        # Only a complete episode may ever appear under its final name, even after a power cut.
+        for path in [*self.temporary.rglob("*"), self.temporary]:
+            flush_to_disk(path)
         if self.final.exists():
             raise FileExistsError(self.final)
         self.temporary.rename(self.final)
+        flush_to_disk(self.final.parent)
 
 
 def require(condition, reason):
