@@ -26,7 +26,7 @@ from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.utils.keyboard import KeyboardState, register_keyboard_controls
 from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
 from lerobot_robot_ufactory.utils.gello_setup import (
-    close_devices, confirm_gello_start, validate_gello_config,
+    close_devices, confirm_gello_start, enable_arm, hold_arm, validate_gello_config,
 )
 
 
@@ -96,6 +96,12 @@ def record(
     resources = ExitStack()
     devices_closed = False
     shutdown_errors = []
+
+    def close_once():
+        nonlocal devices_closed
+        if not devices_closed:
+            shutdown_errors.extend(close_devices(robot, teleop))
+            devices_closed = True
 
     try:
         if collection is not None:
@@ -210,7 +216,11 @@ def record(
             kb_state.set_event('recorded', True)
             print('\n********** Episode Record Loop Start **********')
 
-        with VideoEncodingManager(dataset) if dataset is not None else nullcontext():
+        with (VideoEncodingManager(dataset) if dataset is not None else nullcontext()), \
+                ExitStack() as before_finalize:
+            # Leaving this block finalizes a LeRobot dataset, which can take a while.
+            # Stop the devices first, whether the loop ended normally or not.
+            before_finalize.callback(close_once)
             recorded_episodes = 0
             while not kb_state.get_event('exit') and recorded_episodes < cfg.dataset.num_episodes:
                 time.sleep(0.01)
@@ -239,6 +249,8 @@ def record(
                                 robot.configure(stop_requested=stop_requested)
                             else:
                                 robot.configure()
+                        elif not stop_requested():
+                            enable_arm(robot)  # The previous trial ended with hold().
                         if kb_state.get_event('exit'):
                             break
                         if not stop_requested():
@@ -263,6 +275,7 @@ def record(
                     )
                     if collection is None:
                         record_loop(**loop_args, dataset=dataset, single_task=cfg.dataset.single_task)
+                        hold_arm(robot)
                     else:
                         acquisition_error = None
                         with Episode(session_dir, session, number, robot, teleop, cfg.dataset.fps) as episode:
@@ -278,19 +291,24 @@ def record(
                                     finally:
                                         teleop.set_teleop_enabled(False)
                                     keep_devices_connected = acquisition_error is None and not kb_state.get_event("exit")
+                                    if keep_devices_connected:
+                                        try:
+                                            hold_arm(robot)
+                                        except OSError as exc:
+                                            # The trial's data is complete. Disconnect (which retries the
+                                            # stop), let the operator review it, then report the failure.
+                                            shutdown_errors.append(exc)
+                                            keep_devices_connected = False
                                 finally:
                                     if not keep_devices_connected:
-                                        shutdown_errors.extend(close_devices(robot, teleop))
-                                        devices_closed = True
+                                        close_once()
                             if acquisition_error is None:
                                 try:
                                     cameras.check_writers(videos)
                                 except OSError as exc:
                                     acquisition_error = exc
                             if acquisition_error is not None:
-                                if not devices_closed:
-                                    shutdown_errors.extend(close_devices(robot, teleop))
-                                    devices_closed = True
+                                close_once()
                                 episode.acquisition_error = {"type": type(acquisition_error).__name__,
                                                              "message": str(acquisition_error)}
                                 logging.error("Acquisition stopped: %s", acquisition_error)
@@ -314,6 +332,8 @@ def record(
                                 print("Episode stopped before the first control step. Nothing was saved.")
                         if acquisition_error is not None:
                             raise acquisition_error
+                        if devices_closed:
+                            break  # The arm did not confirm its stop; the error is raised below.
                         if recorded_episodes < cfg.dataset.num_episodes:
                             kb_state.set_event("recorded", False)
                             kb_state.set_event("rerecord_episode", False)
@@ -367,8 +387,7 @@ def record(
         print('\n********** Episode Record Loop Exit **********')
 
         try:
-            if not devices_closed:
-                shutdown_errors.extend(close_devices(robot, teleop))
+            close_once()
         finally:
             try:
                 if listener is not None:

@@ -102,6 +102,21 @@ class MultipleUFRobot(Robot):
             for robot in self.robots.values():
                 robot.configure()
 
+    def hold(self) -> None:
+        """Stop every arm, even if stopping one of them fails."""
+        errors = []
+        for robot in self.robots.values():
+            try:
+                robot.hold()
+            except Exception as exc:
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+    def enable_motion(self) -> None:
+        for robot in self.robots.values():
+            robot.enable_motion()
+
     def disconnect(self) -> None:
         if self._is_async_action:
             for key in self.robots:

@@ -28,7 +28,7 @@ from lerobot_robot_ufactory.utils.stop_signals import stop_on_signals
 from lerobot_robot_ufactory.teleoperators.base_teleop import UFBaseTeleop
 from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 from lerobot_robot_ufactory.utils.gello_setup import (
-    close_devices, confirm_gello_start, validate_gello_config,
+    close_devices, confirm_gello_start, enable_arm, hold_arm, validate_gello_config,
 )
 
 
@@ -123,6 +123,7 @@ def teleop_loop(cfg: TeleopConfig):
                         kb_state.set_event('paused', True)
                         if is_uf_teleop:
                             teleop.set_teleop_enabled(False)
+                        hold_arm(robot)
                     print('⌨   [ESC] Exit  [Space] Reset / Start  [←] Reset')
                 elif not kb_state.is_pressed('key.left') and key_left_pressed:
                     key_left_pressed = False
@@ -133,12 +134,14 @@ def teleop_loop(cfg: TeleopConfig):
                     if kb_state.get_event('paused'):
                         if is_uf_teleop:
                             teleop.set_teleop_enabled(False)
-                        # # print('========== Teleop is paused ==========')
+                        hold_arm(robot)  # Pause means stop now, not after reaching the last target.
                         print('⌨   [ESC] Exit  [Space] Start  [←] Reset')
                     else:
                         if kb_state.get_event('reset'):
                             kb_state.set_event('reset', False)
                             robot.configure()
+                        else:
+                            enable_arm(robot)
                         # print('========== Teleop is start ==========')
                         if is_uf_teleop:
                             obs = robot.get_observation()

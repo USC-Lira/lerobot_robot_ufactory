@@ -386,6 +386,21 @@ class UFRobot(Robot, Thread):
                 raise ConnectionError("xArm real-time feedback stopped. Reconnect the robot before continuing.")
         time.sleep(0.2)
 
+    def hold(self) -> None:
+        """Stop the arm where it is: call whenever tracking ends (trial end, pause).
+
+        The arm is speed-limited, so it lags a fast leader. Without a stop it keeps moving
+        toward the last target it was sent. Call enable_motion() before sending targets again.
+        """
+        if self.real_arm is not None and self.real_arm.connected:
+            self._require_setup_status(self.real_arm.set_state(4), "stop controller")
+
+    def enable_motion(self) -> None:
+        """Re-enable streamed targets after hold()."""
+        mode = 6 if self._control_space == "joint" else 7
+        self._require_setup_status(self.real_arm.set_mode(mode), "set control mode")
+        self._require_setup_status(self.real_arm.set_state(0), "enable control state")
+
     def calibrate(self) -> None:
         self._is_calibrated = True
         pass # CHECK! currently No-op

@@ -112,3 +112,15 @@ def close_devices(*devices):
                 errors.append(exc)
                 logging.warning("Failed to close %s", type(device).__name__, exc_info=True)
     return errors
+
+
+def hold_arm(robot):
+    """Tracking has ended: stop the arm instead of letting it finish its last target."""
+    if hasattr(robot, "hold"):
+        robot.hold()
+
+
+def enable_arm(robot):
+    """Re-enable streamed targets after hold_arm()."""
+    if hasattr(robot, "enable_motion"):
+        robot.enable_motion()
