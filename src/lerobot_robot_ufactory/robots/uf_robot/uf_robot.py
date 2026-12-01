@@ -84,6 +84,7 @@ class UFRobot(Robot, Thread):
 
     config_class = UFRobotConfig
     name = "UFACTORY Robot"
+    _connected_ips = set()  # Arms connected by this process; the system lock allows re-entry.
 
     def __init__(self, config: UFRobotConfig, prefix=''):
         super().__init__(config)
@@ -210,6 +211,11 @@ class UFRobot(Robot, Thread):
 
     def connect(self, calibrate: bool = True) -> None:
         self._arm_lock = acquire_arm_lock(self.config.robot_ip)
+        if self.config.robot_ip in UFRobot._connected_ips:
+            release_lock(self._arm_lock)
+            self._arm_lock = None
+            raise ConnectionError(f"Two robots in this configuration use xArm {self.config.robot_ip}.")
+        UFRobot._connected_ips.add(self.config.robot_ip)
         try:
             self.real_arm = XArmAPI(self.config.robot_ip)
             time.sleep(0.2)
@@ -675,6 +681,7 @@ class UFRobot(Robot, Thread):
         finally:
             self._is_connected = False
             if self._arm_lock is not None:
+                UFRobot._connected_ips.discard(self.config.robot_ip)
                 release_lock(self._arm_lock)
                 self._arm_lock = None
 

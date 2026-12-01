@@ -66,5 +66,19 @@ def release_lock(name):
             return
         entry[1] -= 1
         if entry[1] == 0:
+            del _held[name]  # Forget it first: an interruption must never leave a stale entry.
             os.close(entry[0])
-            del _held[name]
+
+
+def _forget_in_child():
+    # A forked helper (e.g. a dataset writer) must not keep the parent's devices locked
+    # after the parent exits. Closing the child's copies leaves the parent's locks intact.
+    for fd, _ in _held.values():
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    _held.clear()
+
+
+os.register_at_fork(after_in_child=_forget_in_child)

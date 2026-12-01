@@ -111,9 +111,15 @@ def lock_devices(cfg):
     robots = list(robot.robots.values()) if getattr(robot, "robots", None) else [robot]
     teleop = cfg.teleop
     teleops = list(teleop.teleops.values()) if getattr(teleop, "teleops", None) else [teleop]
-    wanted = [(f"xarm-{r.robot_ip}", f"xArm {r.robot_ip}") for r in robots if getattr(r, "robot_ip", None)]
+    # A teleoperator can drive an xArm of its own (the mock teleop does), so lock those too.
+    wanted = [(f"xarm-{c.robot_ip}", f"xArm {c.robot_ip}")
+              for c in [*robots, *teleops] if getattr(c, "robot_ip", None)]
     wanted += [(f"gello-{Path(t.port).expanduser().resolve()}", f"GELLO {t.port}")
                for t in teleops if getattr(t, "port", None)]
+    names = [name for name, _ in wanted]
+    for name, label in wanted:
+        if names.count(name) > 1:
+            raise ValueError(f"The configuration uses {label} more than once.")
     held = []
     try:
         for name, label in wanted:
