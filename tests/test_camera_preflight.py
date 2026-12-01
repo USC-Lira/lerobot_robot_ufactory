@@ -151,7 +151,9 @@ def test_preview_inactive_is_not_started():
     def run(command, **kwargs):
         calls.append(command[2])
         return SimpleNamespace(returncode=3)
-    with preview_handoff(run):
+    def not_running():
+        raise OSError("connection refused")
+    with preview_handoff(run, not_running):
         pass
     assert calls == ["is-active"]
 
@@ -555,3 +557,26 @@ def test_record_checks_the_collection_folder_before_pausing_preview(workflow, mo
     with pytest.raises(ValueError, match="does not exist"):
         workflow.cli.run(args)
     assert workflow.events == events_before  # The camera preview was never paused.
+
+
+def test_preview_owned_by_another_account_blocks_camera_use():
+    calls = []
+    def run(command, **kwargs):
+        calls.append(command[2])
+        return SimpleNamespace(returncode=3)  # This account has no running preview service.
+    with pytest.raises(RuntimeError, match="another account"):
+        # ...but the shared preview endpoint answers: it is running under someone else.
+        with preview_handoff(run, lambda: {"job": {"state": "idle"}, "episode": None}):
+            pytest.fail("Must not open cameras the preview still holds")
+    assert calls == ["is-active"]
+
+
+def test_camera_operations_are_exclusive_across_state_folders(tmp_path):
+    from lerobot_robot_ufactory.scripts import uf_camera_preflight as cli
+    # Two accounts have different state folders but share the cameras.
+    with cli.operation_lock(tmp_path / "alice"):
+        with pytest.raises(RuntimeError, match="already running"):
+            with cli.operation_lock(tmp_path / "bob"):
+                pytest.fail("Two camera operations ran at once")
+    with cli.operation_lock(tmp_path / "bob"):
+        pass  # Released when the first one finished.

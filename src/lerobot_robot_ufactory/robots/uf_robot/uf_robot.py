@@ -1,14 +1,10 @@
 #!/usr/bin/env python
 
-import fcntl
 import os
-import re
-import tempfile
 import time
 import math
 import logging
 import struct
-from pathlib import Path
 import numpy as np
 from enum import IntEnum
 from dataclasses import dataclass
@@ -17,6 +13,7 @@ from contextlib import ExitStack
 from lerobot.robots import Robot
 from lerobot.cameras.utils import make_cameras_from_configs
 from lerobot_robot_ufactory.devices.pika import PikaDevice
+from lerobot_robot_ufactory.utils.system_lock import LockBusy, acquire_lock
 from .uf_robot_config import UFRobotConfig
 from xarm.wrapper import XArmAPI
 from xarm.core.utils import convert
@@ -39,38 +36,15 @@ CARTESIAN_ACTION_KEYS = [
     "pose.x", "pose.y", "pose.z", "pose.rx", "pose.ry", "pose.rz",
 ]
 
-ARM_LOCK_DIR = Path(tempfile.gettempdir())
-
-
 def acquire_arm_lock(robot_ip):
-    """Take the one lock per arm shared by every program and every account on this computer.
-
-    The lock is released automatically if the process exits or crashes.
-    """
-    path = ARM_LOCK_DIR / f"lerobot-ufactory-xarm-{re.sub(r'[^A-Za-z0-9.]', '_', str(robot_ip))}.lock"
+    """Take the one lock per arm shared by every program and every account on this computer."""
     try:
-        while True:
-            try:
-                fd = os.open(path, os.O_RDONLY)
-                break
-            except FileNotFoundError:
-                try:
-                    fd = os.open(path, os.O_RDONLY | os.O_CREAT | os.O_EXCL, 0o644)
-                except FileExistsError:
-                    continue  # Another program created it first; open theirs.
-                os.fchmod(fd, 0o644)  # Other accounts must be able to open it too.
-                break
-    except PermissionError as exc:
-        raise ConnectionError(f"Cannot open the arm lock {path}. Ask an administrator to delete it.") from exc
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
+        return acquire_lock(f"xarm-{robot_ip}")
+    except LockBusy:
         raise ConnectionError(
             f"xArm {robot_ip} is already in use by another teleoperation or recording program "
             "(possibly from another account). Close that program first."
         ) from None
-    return fd
 
 
 class GripperType(IntEnum):

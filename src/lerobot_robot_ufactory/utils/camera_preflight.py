@@ -289,6 +289,15 @@ def preview_handoff(run=subprocess.run, status=preview_status):
     command = ["systemctl", "--user"]
     active = run(command+["is-active", "--quiet", "usc-camera-preview.service"], check=False).returncode == 0
     stopped = False
+    if not active:
+        try:
+            status()
+        except OSError:
+            pass  # No preview is running anywhere: the cameras are free.
+        else:
+            raise RuntimeError("The camera preview is running, but not as this account's "
+                               "usc-camera-preview service (probably another account's). "
+                               "Ask its owner to stop it, then retry.")
     try:
         if active:
             state = status()  # An unavailable control endpoint is not proof that stopping is safe.

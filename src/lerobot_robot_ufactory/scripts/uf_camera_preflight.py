@@ -282,14 +282,18 @@ def optional_check(value, prompt):
 
 @contextmanager
 def operation_lock(state):
-    import fcntl
+    """One camera preflight or recording at a time on this computer, across all accounts."""
+    from lerobot_robot_ufactory.utils.system_lock import LockBusy, acquire_lock
     state.mkdir(parents=True, exist_ok=True)
-    with (state/"operation.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("Another xArm camera preflight or recording is already running.") from None
+    try:
+        fd = acquire_lock("xarm-cameras")
+    except LockBusy:
+        raise RuntimeError("Another xArm camera preflight or recording is already running on this "
+                           "computer (possibly from another account).") from None
+    try:
         yield
+    finally:
+        os.close(fd)
 
 
 def make_run_folder(state, category="runs"):

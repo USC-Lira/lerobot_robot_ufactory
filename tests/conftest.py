@@ -4,6 +4,7 @@ import pytest
 import xarm.wrapper
 
 from lerobot_robot_ufactory.robots.uf_robot import uf_robot
+from lerobot_robot_ufactory.utils import system_lock
 
 
 def _no_real_arm(*args, **kwargs):
@@ -15,5 +16,5 @@ def no_real_hardware(monkeypatch, tmp_path):
     # A test that needs an arm patches XArmAPI itself, replacing this guard.
     monkeypatch.setattr(uf_robot, "XArmAPI", _no_real_arm)
     monkeypatch.setattr(xarm.wrapper, "XArmAPI", _no_real_arm)
-    # Keep test arm locks away from the real ones.
-    monkeypatch.setattr(uf_robot, "ARM_LOCK_DIR", tmp_path)
+    # Keep test locks away from the real ones used on the lab computer.
+    monkeypatch.setattr(system_lock, "LOCK_DIR", tmp_path)
