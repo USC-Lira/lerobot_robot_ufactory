@@ -6,12 +6,14 @@ Teleoperate the lab's xArm7 arms with a GELLO leader arm or a SpaceMouse, and re
 
 ## Profiles
 
-| Profile | Arm | Controller | Recording format |
+| Profile | Arm | Controller | Setup ID in recordings |
 |---|---|---|---|
-| [xarm7_216_gello.yaml](config/liralab/xarm7_216_gello.yaml) | Right, `192.168.1.216` | GELLO | Lab episodes (default) |
-| [xarm7_216_spacemouse.yaml](config/liralab/xarm7_216_spacemouse.yaml) | Right, `192.168.1.216` | SpaceMouse | Lab episodes (default) |
-| [xarm7_239_gello.yaml](config/liralab/xarm7_239_gello.yaml) | Left, `192.168.1.239` | GELLO | LeRobot (`--format=lerobot`) |
-| [dual_xarm7_gello.yaml](config/liralab/dual_xarm7_gello.yaml) | Both | Two GELLOs | LeRobot (`--format=lerobot`) |
+| [xarm7_216_gello.yaml](config/liralab/xarm7_216_gello.yaml) | Right, `192.168.1.216` | GELLO | `liralab_xarm7_right` |
+| [xarm7_216_spacemouse.yaml](config/liralab/xarm7_216_spacemouse.yaml) | Right, `192.168.1.216` | SpaceMouse | `liralab_xarm7_right` |
+| [xarm7_239_gello.yaml](config/liralab/xarm7_239_gello.yaml) | Left, `192.168.1.239` | GELLO | `liralab_xarm7_left` |
+| [dual_xarm7_gello.yaml](config/liralab/dual_xarm7_gello.yaml) | Both | Two GELLOs | `liralab_dual_xarm7` |
+
+All profiles record lab episodes by default; `--format=lerobot` records a LeRobot dataset instead. The recorder picks the setup from [config/liralab/setups](config/liralab/setups) by the profile's arms.
 
 ## Commands
 
@@ -20,6 +22,10 @@ Teleoperate the lab's xArm7 arms with a GELLO leader arm or a SpaceMouse, and re
 | `uf-robot-teleop --config_path=PROFILE` | Teleoperate without recording. |
 | `uf-camera-preflight --config_path=PROFILE` | Choose the cameras to record; optionally check them. |
 | `uf-camera-record --config_path=PROFILE` | Record trials with the chosen cameras. |
+| `uf-robot-camera-calibrate --config_path=PROFILE` | Measure an arm's base relative to the cameras (never moves the arm). |
+| `uf-episode-inspect PATH` | Check recordings against the dataset format and summarize them; works for any setup. |
+
+The dataset format itself (storage, naming, validation) lives in `src/lerobot_robot_ufactory/episode_format/` and knows nothing about xArm. The xArm adapter is `scripts/_uf_lerobot/episode.py`.
 
 ## Tests
 
