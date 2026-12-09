@@ -1,0 +1,20 @@
+# Physical setup: the right xArm7 with its UFACTORY gripper and the bench RealSense cameras.
+# The recorder selects this file automatically when a profile drives exactly this arm.
+schema_version: 1
+setup_id: liralab_xarm7_right
+robots:
+  robot_0:
+    model: xArm7
+    arm_id: arm216
+    robot_ip: "192.168.1.216"
+    components: {arm: arm, gripper: gripper}  # Component IDs used in the recorded files.
+    base_frame: robot_base
+    tcp_frame: tcp
+    # Robot base to camera rig, written by uf-robot-camera-calibrate (guide section 6).
+    # Until that file exists, recordings declare this link as unresolved.
+    robot_camera_calibration: ../calibration/robot_camera_arm216.json
+cameras:  # Bench cameras by serial; only those selected in camera preflight are recorded.
+  external_0: {serial: "035622251296", role: external}
+  external_1: {serial: "217222067304", role: external}
+  external_2: {serial: "346222071159", role: external}
+  external_3: {serial: "346222073068", role: external}

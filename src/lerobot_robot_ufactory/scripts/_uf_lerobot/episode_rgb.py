@@ -10,7 +10,7 @@ from threading import Event, Lock, Thread
 import av
 import numpy as np
 
-from .episode import ENCODING, MAX_AGE_NS
+from .episode import CAMERA_RIG_FRAME, ENCODING, MAX_AGE_NS
 
 
 class RGBVideo:
@@ -93,19 +93,21 @@ def describe_camera(spec, intrinsics, clock, board_status):
     optical = camera_id + "_rgb_optical"
     fx, fy, cx, cy = (intrinsics[key] for key in ("fx", "fy", "cx", "cy"))
     distortion = intrinsics["distortion_model"].removeprefix("distortion.")
+    host = {"clock_source_id": "host", "semantics": "host_monotonic_at_sdk_queue_dequeue"}
+    sources = {"0": host, "1": {"clock_source_id": camera_id, "semantics": "sdk_global_frame_time"}} if clock else {"0": host}
+    rgb_clock = {"clock_source_id": camera_id, "fallback_clock_source_id": "host"} if clock else {"clock_source_id": "host"}
     descriptor = {
-        "role": "external", "hardware_id": spec["serial"], "parent_frame": "camera_rig_reference",
+        "role": spec.get("role", "external"), "hardware_id": spec["serial"], "parent_frame": CAMERA_RIG_FRAME,
         "calibration_id": spec["calibration_id"], "board_check_status": board_status,
         "modalities": {
             "rgb": {
                 "file": f"videos/{camera_id}.mp4", "hdf5_group": f"/cameras/{camera_id}/rgb",
                 "step_frame_index_path": f"/steps/cameras/{camera_id}/rgb/frame_index",
                 "width": width, "height": height, "decoded_color_order": "rgb",
-                "nominal_rate_hz": spec["fps"], "clock_source_id": camera_id if clock else "host",
+                "nominal_rate_hz": spec["fps"], **rgb_clock,
                 "timestamp_semantics": "sdk_global_frame_time_or_host_receive" if clock else "host_receive",
                 "timestamp_source_path": f"/cameras/{camera_id}/rgb/timestamp_source",
-                "timestamp_source_values": {"0": "host_monotonic_at_sdk_queue_dequeue",
-                                            "1": "sdk_global_frame_time"},
+                "timestamp_source_values": sources,
                 "frame_selection": "latest_available", "max_age_ns": MAX_AGE_NS,
                 "optical_frame": optical, "encoding": ENCODING,
                 "intrinsics": {"K": [[fx, 0, cx], [0, fy, cy], [0, 0, 1.0]],
@@ -116,7 +118,7 @@ def describe_camera(spec, intrinsics, clock, board_status):
             }
         },
     }
-    transform = {"parent_frame": "camera_rig_reference", "child_frame": optical, "type": "static",
+    transform = {"parent_frame": CAMERA_RIG_FRAME, "child_frame": optical, "type": "static",
                  "T_parent_child": spec["transform"]}
     return descriptor, transform
 

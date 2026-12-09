@@ -1,0 +1,18 @@
+# Physical setup: the left xArm7 with its UFACTORY gripper and the bench RealSense cameras.
+# The recorder selects this file automatically when a profile drives exactly this arm.
+schema_version: 1
+setup_id: liralab_xarm7_left
+robots:
+  robot_0:
+    model: xArm7
+    arm_id: arm239
+    robot_ip: "192.168.1.239"
+    components: {arm: arm, gripper: gripper}
+    base_frame: robot_base
+    tcp_frame: tcp
+    robot_camera_calibration: ../calibration/robot_camera_arm239.json
+cameras:
+  external_0: {serial: "035622251296", role: external}
+  external_1: {serial: "217222067304", role: external}
+  external_2: {serial: "346222071159", role: external}
+  external_3: {serial: "346222073068", role: external}

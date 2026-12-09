@@ -42,12 +42,14 @@ def record(
     logging.info(pformat(asdict(cfg)))
     if collection is not None:
         from lerobot_robot_ufactory.scripts._uf_lerobot.episode import (
-            Episode, create_session, validate_setup_identity,
+            Episode, bind_arms, create_session, remove_if_empty,
         )
         from lerobot_robot_ufactory.scripts._uf_lerobot.episode_rgb import CameraRig
+        from lerobot_robot_ufactory.scripts._uf_lerobot.setup_config import check_matches_profile
 
-        validate_setup_identity(cfg.robot.id, getattr(cfg.robot, "robot_ip", None))
-        robot_config = replace(cfg.robot, cameras={})
+        setup = collection["setup"]
+        check_matches_profile(setup, cfg.robot)  # Before any device is constructed.
+        robot_config = without_cameras(cfg.robot)  # The episode format reads cameras natively.
     else:
         robot_config = cfg.robot
 
@@ -63,6 +65,8 @@ def record(
 
     robot = make_robot_from_config(robot_config)
     teleop = make_teleoperator_from_config(cfg.teleop) if cfg.teleop is not None else None
+    if collection is not None:
+        arms = bind_arms(robot, teleop, setup, collection["robot_camera"])
 
     # Fall back to identity pipelines when the caller doesn't supply processors.
     if (
@@ -105,11 +109,13 @@ def record(
             devices_closed = True
 
     device_locks = []
+    session_dir = None
+    recorded_episodes = 0
     try:
         # Before anything is opened or created: the GELLO driver kills other port users.
         device_locks = lock_devices(cfg)
         if collection is not None:
-            session_dir, session = create_session(Path(collection["root"]))
+            session_dir, session = create_session(Path(collection["root"]), setup["setup_id"])
             cameras = resources.enter_context(CameraRig(collection["cameras"], collection["board_status"]))
             robot.capture_episode_signals = True
         elif cfg.resume:
@@ -288,7 +294,7 @@ def record(
                             close_once()
                     else:
                         acquisition_error = None
-                        with Episode(session_dir, session, number, robot, teleop, cfg.dataset.fps) as episode:
+                        with Episode(session_dir, session, number, arms, cfg.dataset.fps) as episode:
                             with cameras.capture(episode) as videos:
                                 keep_devices_connected = False
                                 try:
@@ -414,6 +420,12 @@ def record(
                     resources.close()
                 finally:
                     release_locks(device_locks)
+                    if session_dir is not None and recorded_episodes == 0:
+                        try:
+                            if remove_if_empty(session_dir):
+                                print("No trial was kept; the empty session folder was removed.")
+                        except OSError:
+                            logging.warning("Could not remove the empty session folder %s", session_dir)
 
         if dataset:
             dataset.finalize()
@@ -428,9 +440,17 @@ def record(
                 logging.warning('No episodes saved — skipping push to hub')
         if shutdown_errors and (collection is not None or stop_failed):
             raise ConnectionError(f"Device shutdown failed: {shutdown_errors[0]}") from shutdown_errors[0]
-    if collection is not None:
+    if collection is not None and recorded_episodes:
         print(f"Saved {recorded_episodes} trial(s) in {session_dir / 'episodes'}")
     return dataset
+
+
+def without_cameras(robot_config):
+    """The same arms, with no LeRobot cameras (on a two-arm profile, cameras sit on one arm)."""
+    if getattr(robot_config, "robots", None):
+        return replace(robot_config, robots={key: replace(child, cameras={})
+                                             for key, child in robot_config.robots.items()})
+    return replace(robot_config, cameras={})
 
 def discard_typed_keys():
     """Keys pressed during the trial (Space, arrows) also reached the terminal; drop them."""

@@ -38,6 +38,26 @@ class MultipleUFRobot(Robot):
         for robot in self.robots.values():
             self.cameras.update(robot.cameras)
 
+    # Episode recording reads each arm's samples after every observation and command.
+    @property
+    def capture_episode_signals(self) -> bool:
+        return all(robot.capture_episode_signals for robot in self.robots.values())
+
+    @capture_episode_signals.setter
+    def capture_episode_signals(self, value: bool) -> None:
+        if value and self._is_async_action:
+            raise ValueError("Episode recording needs async_action: false, so each command is recorded in its step.")
+        for robot in self.robots.values():
+            robot.capture_episode_signals = value
+
+    @property
+    def observation_samples(self) -> dict:
+        return {key: sample for robot in self.robots.values() for key, sample in robot.observation_samples.items()}
+
+    @property
+    def action_samples(self) -> dict:
+        return {key: sample for robot in self.robots.values() for key, sample in robot.action_samples.items()}
+
     def run_action_loop(self, action_queue: queue.Queue, robot: Robot):
         while robot.is_connected:
             try:
@@ -92,15 +112,18 @@ class MultipleUFRobot(Robot):
         for robot in self.robots.values():
             robot.calibrate()
 
-    def configure(self) -> None:
+    def configure(self, *, stop_requested=None) -> None:
         if self._is_async_configure:
             with ThreadPoolExecutor(max_workers=len(self.robots)) as pool:
-                futures = [pool.submit(robot.configure) for robot in self.robots.values()]
+                futures = [pool.submit(robot.configure, stop_requested=stop_requested)
+                           for robot in self.robots.values()]
                 for future in futures:
                     future.result()
         else:
             for robot in self.robots.values():
-                robot.configure()
+                if stop_requested and stop_requested():
+                    return
+                robot.configure(stop_requested=stop_requested)
 
     def hold(self) -> None:
         """Stop every arm, even if stopping one of them fails."""
@@ -133,13 +156,19 @@ class MultipleUFRobot(Robot):
             observations.update(robot.get_observation())
         return observations
 
-    def send_action(self, action: dict[str, Any]) -> dict[str, Any]:
+    def send_action(self, action: dict[str, Any], *, stop_requested=None) -> dict[str, Any]:
         if self._is_async_action:
+            if stop_requested is not None:
+                raise ValueError("A cancellable command needs async_action: false.")
             for key in self.robots:
                 action_subset = {k: v for k, v in action.items() if k.startswith(f"{key}.")}
                 self.action_queues[key].put(action_subset)
         else:
+            for robot in self.robots.values():
+                robot.action_samples = {}  # An arm skipped after a stop has no command this step.
             for key, robot in self.robots.items():
+                if stop_requested and stop_requested():
+                    break
                 action_subset = {k: v for k, v in action.items() if k.startswith(f"{key}.")}
-                robot.send_action(action_subset)
+                robot.send_action(action_subset, stop_requested=stop_requested)
         return action

@@ -360,8 +360,12 @@ def record_saved(args, devices, sdk):
         from lerobot_robot_ufactory.scripts._uf_lerobot.episode import (
             camera_setup, check_collection_root, validate_profile,
         )
+        from lerobot_robot_ufactory.scripts._uf_lerobot.setup_config import (
+            load_setups, match_setup, robot_camera_links, setups_folder,
+        )
 
-        validate_profile(config)
+        setup = match_setup(config["robot"], load_setups(setups_folder(args.config_path)))
+        validate_profile(config, setup)
         root = args.collection_root or os.environ.get("UF_COLLECTION_ROOT")
         if not root:
             raise ValueError("Set UF_COLLECTION_ROOT or pass --collection-root to the shared collection directory.")
@@ -374,10 +378,17 @@ def record_saved(args, devices, sdk):
         calibration_id, archive = run_worker(args, "--episode-calibration-worker")
         if board_status == "PASS" and preflight["extrinsics"].get("calibration_id") != calibration_id:
             raise ValueError("The active calibration changed after preflight. Rerun camera preflight.")
+        links = robot_camera_links(setup, calibration_id, archive.get("reference_serial"))
         collection = {
             "root": str(Path(root).expanduser().resolve()), "board_status": board_status,
-            "cameras": camera_setup(chosen, calibration_id, archive),
+            "setup": setup, "cameras": camera_setup(chosen, calibration_id, archive, setup),
+            "robot_camera": links,
         }
+        print(f"Setup: {setup['setup_id']}")
+        for robot_id, link in links.items():
+            if link["status"] != "available":
+                print(f"WARN: {setup['robots'][robot_id]['arm_id']}: {link['reason']}. Recordings will "
+                      "declare the robot-to-camera link as unresolved (guide section 6).")
     folder = make_run_folder(state, "recordings")
     config_path, report_path = folder/"record.yaml", folder/"report.json"
     config_path.write_text(yaml.safe_dump(config, sort_keys=False))

@@ -26,8 +26,9 @@ from lerobot_robot_ufactory.robots.uf_robot import UFRobot
 from lerobot_robot_ufactory.scripts import uf_lerobot_record
 from lerobot_robot_ufactory.scripts._uf_lerobot import episode_rgb
 from lerobot_robot_ufactory.scripts._uf_lerobot.episode import (
-    CAMERA_IDS, camera_setup, controller_calibration, create_session, validate_episode, validate_profile,
+    camera_setup, controller_calibration, create_session, validate_episode, validate_profile, xarm_requirements,
 )
+from lerobot_robot_ufactory.scripts._uf_lerobot.setup_config import load_setups, match_setup
 from lerobot_robot_ufactory.teleoperators.gello_teleop import GelloTeleop
 from lerobot_robot_ufactory.teleoperators.space_mouse import SpaceMouseTeleop
 
@@ -55,10 +56,33 @@ class SimulatedCameras(episode_rgb.CameraRig):
             self.stop.wait(max(0, next_frame - time.monotonic()))
 
 
-def collection(root, reference_serial="035622251296"):
+SETUPS = Path(__file__).resolve().parents[1] / "config/liralab/setups"
+
+
+def lab_setup(*arms):
+    """The setup file the recorder picks for these (arm ID, address) pairs."""
+    if len(arms) == 1:
+        (arm_id, address), = arms
+        robot = {"type": "uf::robot", "id": arm_id, "robot_ip": address}
+    else:
+        robot = {"type": "uf::multiple_robot",
+                 "robots": {arm_id: {"id": arm_id, "robot_ip": address} for arm_id, address in arms}}
+    return match_setup(robot, load_setups(SETUPS))
+
+
+RIGHT = lab_setup(("arm216", "192.168.1.216"))
+CAMERA_IDS = {camera["serial"]: camera_id for camera_id, camera in RIGHT["cameras"].items()}
+
+
+def unmeasured(setup):
+    return {robot_id: {"status": "unavailable", "reason": "robot-camera calibration not measured in this test"}
+            for robot_id in setup["robots"]}
+
+
+def collection(root, reference_serial="035622251296", setup=RIGHT, robot_camera=None):
     specs = [
         {
-            "id": camera_id, "serial": serial, "fps": fps, "calibration_id": "mock",
+            "id": camera_id, "role": "external", "serial": serial, "fps": fps, "calibration_id": "mock",
             "reference_serial": reference_serial,
             "intrinsics": {"image_size": [64, 48], "fx": 50.0, "fy": 50.0,
                            "cx": 32.0, "cy": 24.0, "coeffs": [0.0] * 5,
@@ -67,13 +91,70 @@ def collection(root, reference_serial="035622251296"):
         }
         for (serial, camera_id), fps in zip(list(CAMERA_IDS.items())[1:3], [15, 30], strict=True)
     ]
-    return {"root": str(root), "cameras": specs, "board_status": "SKIPPED"}
+    return {"root": str(root), "cameras": specs, "board_status": "SKIPPED", "setup": setup,
+            "robot_camera": robot_camera or unmeasured(setup)}
+
+
+def simulated_arm(monkeypatch, robot, *, rejected=False):
+    """A mock xArm controller behind a real UFRobot: connect, observe and command without hardware."""
+    pose = [300, 0, 400, 0, 0, np.pi / 2]
+    arm = Mock(
+        error_code=0, mode=6, sn="test-arm", default_is_radian=False,
+        version_number=(2, 5, 0), _arm=SimpleNamespace(reported=True, _is_first_report=False),
+        tcp_offset=[1, 2, 30, 90, 0, 0],
+        world_offset=[-10, 20, 0, 0, 0, -90],
+        get_joint_states=Mock(return_value=(0, [[0.2] * 7, [0.0] * 7, [0.0] * 7])),
+        get_state=Mock(side_effect=chain([(0, 1)], repeat((0, 2)))), get_cmdnum=Mock(return_value=(0, 0)),
+        get_position_aa=Mock(return_value=(0, pose)),
+        get_gripper_position=Mock(return_value=(0, 600)),
+        set_servo_angle=Mock(return_value=0),
+        set_position_aa=Mock(return_value=0),
+        getset_tgpio_modbus_data=Mock(side_effect=lambda packet: (0, packet[:6])),
+    )
+    if rejected:
+        def joint_response():
+            # Each trial sends up to seven steps. Reject just the fifth command.
+            for response in [0, 0, 0, 0, APIState.JOINT_LIMIT]:
+                yield response
+            while True:
+                yield 0
+        arm.set_servo_angle.side_effect = joint_response()
+
+    def connect(*args, **kwargs):
+        robot._is_connected = True
+        robot.real_arm = arm
+        robot._rt_report_normal = True
+        robot.rt_actual_tcp_pose = pose
+        robot.rt_actual_tcp_speed = [0.0] * 6
+        robot.rt_actual_joint_pos = [0.2] * 7
+        robot.rt_actual_joint_speed = [0.0] * 7
+
+    def refresh_rt_state():
+        robot.rt_receive_ns = time.monotonic_ns()
+        return read_observation()
+
+    read_observation = robot.get_observation
+    monkeypatch.setattr(robot, "get_observation", refresh_rt_state)
+    monkeypatch.setattr(robot, "connect", connect)
+    monkeypatch.setattr(robot, "configure", Mock())
+    return arm
+
+
+def simulated_gello(monkeypatch, teleop):
+    teleop.gello_agent = SimpleNamespace(_robot=SimpleNamespace(
+        _joint_offsets=np.arange(8, dtype=float), gripper_open_close=(1.0, 0.5),
+    ))
+    monkeypatch.setattr(teleop, "set_teleop_enabled", Mock())
+    monkeypatch.setattr(
+        teleop, "get_action",
+        lambda: {f"J{i}.pos": 0.2 for i in range(1, 8)} | {"gripper.pos": 1.25},
+    )
 
 
 @pytest.fixture
 def hardware(monkeypatch, tmp_path):
     def setup(controller, *, rejected=False, empty_cameras=(), num_episodes=1,
-              reference_serial="035622251296"):
+              reference_serial="035622251296", robot_camera=None):
         is_gello = controller == "gello"
         profile = f"xarm7_216_{controller}.yaml"
         cfg = config(monkeypatch, profile, uf_lerobot_record)
@@ -82,59 +163,13 @@ def hardware(monkeypatch, tmp_path):
         cfg.dataset.num_episodes = num_episodes
         cfg.display_data = False
         (tmp_path / "collection").mkdir()  # Created once by the lab administrator.
-        archive = collection(tmp_path / "collection", reference_serial)
+        archive = collection(tmp_path / "collection", reference_serial, robot_camera=robot_camera)
 
         robot = UFRobot(replace(cfg.robot, cameras={}))
-        pose = [300, 0, 400, 0, 0, np.pi / 2]
-        arm = Mock(
-            error_code=0, mode=6, sn="test-arm", default_is_radian=False,
-            version_number=(2, 5, 0), _arm=SimpleNamespace(reported=True, _is_first_report=False),
-            tcp_offset=[1, 2, 30, 90, 0, 0],
-            world_offset=[-10, 20, 0, 0, 0, -90],
-            get_joint_states=Mock(return_value=(0, [[0.2] * 7, [0.0] * 7, [0.0] * 7])),
-            get_state=Mock(side_effect=chain([(0, 1)], repeat((0, 2)))), get_cmdnum=Mock(return_value=(0, 0)),
-            get_position_aa=Mock(return_value=(0, pose)),
-            get_gripper_position=Mock(return_value=(0, 600)),
-            set_servo_angle=Mock(return_value=0),
-            set_position_aa=Mock(return_value=0),
-            getset_tgpio_modbus_data=Mock(side_effect=lambda packet: (0, packet[:6])),
-        )
-        if rejected:
-            def joint_response():
-                # Each trial sends up to seven steps. Reject just the fifth command.
-                for response in [0, 0, 0, 0, APIState.JOINT_LIMIT]:
-                    yield response
-                while True:
-                    yield 0
-            arm.set_servo_angle.side_effect = joint_response()
-
-        def connect():
-            robot._is_connected = True
-            robot.real_arm = arm
-            robot._rt_report_normal = True
-            robot.rt_actual_tcp_pose = pose
-            robot.rt_actual_tcp_speed = [0.0] * 6
-            robot.rt_actual_joint_pos = [0.2] * 7
-            robot.rt_actual_joint_speed = [0.0] * 7
-
-        def refresh_rt_state():
-            robot.rt_receive_ns = time.monotonic_ns()
-            return read_observation()
-
-        read_observation = robot.get_observation
-        monkeypatch.setattr(robot, "get_observation", refresh_rt_state)
-        monkeypatch.setattr(robot, "connect", connect)
-        monkeypatch.setattr(robot, "configure", Mock())
+        arm = simulated_arm(monkeypatch, robot, rejected=rejected)
         if is_gello:
             teleop = GelloTeleop(cfg.teleop)
-            teleop.gello_agent = SimpleNamespace(_robot=SimpleNamespace(
-                _joint_offsets=np.arange(8, dtype=float), gripper_open_close=(1.0, 0.5),
-            ))
-            monkeypatch.setattr(teleop, "set_teleop_enabled", Mock())
-            monkeypatch.setattr(
-                teleop, "get_action",
-                lambda: {f"J{i}.pos": 0.2 for i in range(1, 8)} | {"gripper.pos": 1.25},
-            )
+            simulated_gello(monkeypatch, teleop)
         else:
             teleop = SpaceMouseTeleop(cfg.teleop)
         monkeypatch.setattr(teleop, "connect", lambda: setattr(teleop, "_is_connected", True))
@@ -289,10 +324,12 @@ def test_kept_failed_trial_preserves_the_cameras_that_recorded(hardware):
 def test_right_profile_rejects_left_robot_address(controller):
     path = Path(__file__).parents[1] / "config/liralab" / f"xarm7_216_{controller}.yaml"
     profile = yaml.safe_load(path.read_text())
-    validate_profile(profile)
+    validate_profile(profile, RIGHT)
     profile["robot"]["robot_ip"] = "192.168.1.239"
-    with pytest.raises(ValueError, match="right xArm7"):
-        validate_profile(profile)
+    with pytest.raises(ValueError, match="do not match setup liralab_xarm7_right"):
+        validate_profile(profile, RIGHT)
+    with pytest.raises(ValueError, match="No setup file describes exactly these arms: arm216 at 192.168.1.239"):
+        match_setup(profile["robot"], load_setups(SETUPS))
 
 
 def test_live_collection_checks_identity_before_constructing_devices(monkeypatch, tmp_path):
@@ -300,7 +337,7 @@ def test_live_collection_checks_identity_before_constructing_devices(monkeypatch
     cfg.robot.robot_ip = "192.168.1.239"
     factory = Mock()
     monkeypatch.setattr(uf_lerobot_record, "make_robot_from_config", factory)
-    with pytest.raises(ValueError, match="right xArm7"):
+    with pytest.raises(ValueError, match="do not match setup"):
         uf_lerobot_record.record(cfg, collection=collection(tmp_path))
     factory.assert_not_called()
 
@@ -355,13 +392,14 @@ def test_cancellation_stops_controller_before_video_drain(hardware, monkeypatch,
         # Esc stops the arm first, then asks about the trial and ends the run normally.
         run(["n", "Collector", "n", "Task", "Instructions", "fail", "no"])
     assert list(root.glob("*/episodes/*")) == []
+    assert not list(root.glob("liralab_xarm7_right__*"))  # Nothing kept: no empty session folder.
 
 
 def test_sessions_reuse_registry_ids(monkeypatch, tmp_path):
     answers = iter(["n", "Zoë", "n", "Task", "Instructions", "1", "1"])
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
-    _, first = create_session(tmp_path)
-    _, second = create_session(tmp_path)
+    _, first = create_session(tmp_path, "liralab_xarm7_right")
+    _, second = create_session(tmp_path, "liralab_xarm7_right")
     assert first["user_id"] == second["user_id"] and first["task_id"] == second["task_id"]
     assert first["session_id"] != second["session_id"]
     assert first["setup_id"] == second["setup_id"]
@@ -370,7 +408,7 @@ def test_sessions_reuse_registry_ids(monkeypatch, tmp_path):
 def test_uncalibrated_camera_has_clear_error():
     with pytest.raises(ValueError, match=r"Camera 5 .*no supported .* calibration"):
         camera_setup([{"serial": "unknown_serial", "backend": "realsense", "number": 5}], "test",
-                     {"cameras": {}})
+                     {"cameras": {}}, RIGHT)
 
 
 def test_global_time_mapping_and_invalid_domain():
@@ -522,9 +560,10 @@ def test_camera_setup_keeps_reference_even_if_it_is_not_selected():
     calibrated = {"T_reference_from_camera": np.eye(4).tolist(), "factory_intrinsics": {"image_size": [1280, 720]}}
     archive = {"reference_serial": reference, "cameras": {serial: calibrated, reference: calibrated}}
     spec, = camera_setup(
-        [{"serial": serial, "backend": "realsense", "fps": 15, "number": 2}], "test", archive,
+        [{"serial": serial, "backend": "realsense", "fps": 15, "number": 2}], "test", archive, RIGHT,
     )
     assert spec["reference_serial"] == reference
+    assert (spec["id"], spec["role"]) == ("external_1", "external")
 
 
 def test_realtime_reader_handles_initial_eof(monkeypatch):
@@ -893,7 +932,7 @@ def test_profile_rejects_invalid_recording_limits(field, value):
     profile = yaml.safe_load(path.read_text())
     profile["dataset"][field] = value
     with pytest.raises(ValueError, match="finite and positive"):
-        validate_profile(profile)
+        validate_profile(profile, RIGHT)
 
 
 @pytest.mark.parametrize("missing", ["session_id", "setup_id", "user_id", "task"])
@@ -925,8 +964,10 @@ def test_validator_requires_both_xarm_controls(hardware):
             del metadata["signals"][path]
             del trajectory[path]
     meta_path.write_text(json.dumps(metadata))
+    # The shared validator accepts any consistent set of controls; this collector requires both.
+    validate_episode(folder)
     with pytest.raises(ValueError, match="xArm controlled components"):
-        validate_episode(folder)
+        xarm_requirements([SimpleNamespace(robot_id="robot_0", arm="arm", gripper="gripper")])(metadata)
 
 
 @pytest.mark.parametrize("field", ["episode_id", "session_id", "started_at_utc", "camera transform", "control step timing"])
@@ -979,7 +1020,7 @@ def test_validator_enforces_required_xarm_signal_semantics(hardware, defect):
 
 @pytest.mark.parametrize("defect, reason", [
     ("matrix_timestamps", "frame timing"),
-    ("host_only_capture_time", "clock source"),
+    ("host_only_capture_time", "clock source|timestamp source"),
     ("different_reference_path", "frame paths|declared streams"),
 ])
 def test_validator_rejects_inconsistent_rgb_timing_arrays(hardware, defect, reason):
@@ -1241,7 +1282,7 @@ def test_missing_collection_folder_is_not_created(monkeypatch, tmp_path):
     root = tmp_path / "shared" / "xarm-collection"
     monkeypatch.setattr("builtins.input", lambda prompt: pytest.fail("asked before checking the folder"))
     with pytest.raises(ValueError, match="does not exist"):
-        create_session(root)
+        create_session(root, "liralab_xarm7_right")
     assert not root.exists()
 
 
@@ -1252,7 +1293,7 @@ def test_shared_files_take_the_collection_folder_group(monkeypatch, tmp_path):
     monkeypatch.setattr("builtins.input", lambda prompt: next(answers))
     chowned = []
     monkeypatch.setattr(os, "chown", lambda path, uid, gid: chowned.append((Path(path).name, gid)))
-    folder, _ = create_session(root)
+    folder, _ = create_session(root, "liralab_xarm7_right")
     group = root.stat().st_gid
     assert {name for name, gid in chowned if gid == group} >= {".registry.lock", folder.name}
     for name in ("users.json", "tasks.json", ".registry.lock"):
@@ -1292,7 +1333,7 @@ def test_escape_asks_about_the_current_trial_and_can_keep_it(hardware, monkeypat
 
 
 def test_a_kept_trial_that_fails_to_save_is_moved_aside_not_deleted(hardware, monkeypatch):
-    from lerobot_robot_ufactory.scripts._uf_lerobot import episode as episode_module
+    from lerobot_robot_ufactory.episode_format import validate as episode_module
 
     run, _, root = hardware("gello")
 
@@ -1313,7 +1354,7 @@ def test_a_kept_trial_that_fails_to_save_is_moved_aside_not_deleted(hardware, mo
     ("unregistered_video", "video files"),
     ("action_after_next_step", "submission timing"),
     ("shuffled_velocity_labels", "joint order"),
-    ("missing_field", "missing or malformed"),
+    ("missing_field", "missing or malformed|declared streams"),
 ])
 def test_validator_rejects_data_the_spec_forbids(hardware, defect, reason):
     record, _, root = hardware("gello")
@@ -1381,7 +1422,7 @@ def test_recording_refuses_a_busy_gello_before_creating_a_session(hardware):
 
 
 def test_a_kept_trial_stays_on_disk_when_it_cannot_be_moved_aside(hardware, monkeypatch):
-    from lerobot_robot_ufactory.scripts._uf_lerobot import episode as episode_module
+    from lerobot_robot_ufactory.episode_format import validate as episode_module
 
     run, _, root = hardware("gello")
 

@@ -111,6 +111,8 @@ class UFRobot(Robot, Thread):
         self.capture_episode_signals = False
         self.observation_samples = {}
         self.action_samples = {}
+        # Dataset component IDs for this arm's streams; a two-arm setup names them per side.
+        self.episode_components = {"arm": "arm", "gripper": "gripper"}
 
         self._cmd_cnt = 0
 
@@ -479,7 +481,12 @@ class UFRobot(Robot, Thread):
 
     def _observe_episode(self, key, values, received):
         values = np.array(values, dtype=np.float64)
-        self.observation_samples["observation/" + key] = (values, received, bool(np.isfinite(values).all()))
+        self.observation_samples["observation/" + self._episode_key(key)] = (
+            values, received, bool(np.isfinite(values).all()))
+
+    def _episode_key(self, key):
+        component, name = key.split("/", 1)
+        return f"{self.episode_components[component]}/{name}"
 
     def _observe_episode_joints(self, position, velocity, received):
         self._observe_episode("arm/joint_position", position[:self._dof], received)
@@ -501,10 +508,11 @@ class UFRobot(Robot, Thread):
             return command(*args, **kwargs)
         submitted = time.monotonic_ns()
         sample = np.asarray(values, dtype=np.float64)
-        self.action_samples["action/" + key] = (sample, submitted, False)
+        path = "action/" + self._episode_key(key)
+        self.action_samples[path] = (sample, submitted, False)
         result = command(*args, **kwargs)
         code = result[0] if isinstance(result, (list, tuple)) else result
-        self.action_samples["action/" + key] = (sample, submitted, code == 0)
+        self.action_samples[path] = (sample, submitted, code == 0)
         if code in (APIState.NOT_CONNECTED, APIState.NO_TCP, APIState.RES_TIMEOUT, APIState.WAIT_FINISH_TIMEOUT):
             raise ConnectionError(f"xArm connection failure submitting {key} (SDK code {code}).")
         if code != 0:

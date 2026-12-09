@@ -515,7 +515,7 @@ def edited_lab_profile(tmp_path):
 
 def test_camera_record_defaults_to_episode_with_saved_selection(workflow, monkeypatch, tmp_path):
     import numpy as np
-    from lerobot_robot_ufactory.scripts._uf_lerobot.episode import CAMERA_IDS
+    from test_robot_episode import CAMERA_IDS
 
     cli = workflow.cli
     preflight_camera = workflow.devices[1]

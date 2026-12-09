@@ -1,0 +1,27 @@
+# Physical setup: both xArm7 arms, each with its UFACTORY gripper, and the bench RealSense cameras.
+# Component IDs carry the side, as the dataset format asks for several arms.
+schema_version: 1
+setup_id: liralab_dual_xarm7
+robots:
+  robot_0:
+    model: xArm7
+    arm_id: arm216
+    robot_ip: "192.168.1.216"
+    components: {arm: right_arm, gripper: right_gripper}
+    base_frame: right_robot_base
+    tcp_frame: right_tcp
+    # The same measurement as the single-arm setup uses.
+    robot_camera_calibration: ../calibration/robot_camera_arm216.json
+  robot_1:
+    model: xArm7
+    arm_id: arm239
+    robot_ip: "192.168.1.239"
+    components: {arm: left_arm, gripper: left_gripper}
+    base_frame: left_robot_base
+    tcp_frame: left_tcp
+    robot_camera_calibration: ../calibration/robot_camera_arm239.json
+cameras:
+  external_0: {serial: "035622251296", role: external}
+  external_1: {serial: "217222067304", role: external}
+  external_2: {serial: "346222071159", role: external}
+  external_3: {serial: "346222073068", role: external}
